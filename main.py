@@ -207,10 +207,57 @@ def main(page: ft.Page):
         except DeviceError as e:
             return e.message
 
+    def demo_seed():
+        """把 STATE 灌成一台完整的演示假设备。
+
+        只在打开演示模式那一刻调一次；之后动态量（PM2.5 / 风速 / 滤芯寿命）由
+        HomeView 的演示循环自己推进。设备真值在演示模式下会被 Link 跳过，
+        所以这份状态不会被真机覆盖。
+        """
+        S = STATE
+        S["pm25"] = 24.0
+        S["aqi"] = 31
+        S["power"] = True
+        S["fan_state"] = "on"
+        S["mode"] = "auto"          # 开局落在自动，方便看风速跟着 AQI 走
+        S["speed"] = 60
+        S["last_manual_speed"] = 60
+        S["hw_speed"] = 30
+        S["filter_percent"] = 78
+        S["filter_hours"] = 320
+        S["filter_life_hours"] = 4320
+        S["filter_due"] = False
+        S["led_on"] = True
+        S["led_visible"] = True
+        S["led_always_on"] = True
+        S["led_effect"] = 0
+        S["led_color"] = "#2FD1B8"
+        S["led_brightness"] = 78       # 界面里的 0–100（固件原生 0–255 已在投影时换算）
+        S["led_speed"] = 5
+        S["child_lock"] = False
+        S["night"] = False
+        S["a1_name"] = "A1-Demo"
+        S["a1_version"] = "0.9.27-community"
+        S["a1_ip"] = "192.168.0.1"
+        S["m1"] = {
+            "pm25": 24.0,
+            "hcho": 0.021,
+            "co2": 612.0,
+            "temp": 26.4,
+            "humidity": 55.0,
+            "pressure": 1008.2,
+            "sensor_valid": True,
+            "ts": time.time(),
+        }
+        S["demo_t0"] = time.time()      # 滤芯按演示时长缓慢下降
+        S["last_update"] = time.time()
+        apply_conn()
+
     STATE["link"] = LINK
     STATE["save_hosts"] = save_hosts
     STATE["probe"] = probe
     STATE["apply_conn"] = apply_conn
+    STATE["demo_seed"] = demo_seed
 
     # ---------- 主界面 ----------
     def build_main():

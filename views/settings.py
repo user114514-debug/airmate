@@ -229,6 +229,25 @@ class SettingsView(ft.Column):
 
     # ---------- 设备地址 ----------
     def _refresh_dev_text(self):
+        if self.state.get("demo_mode"):
+            # 演示模式下没有真实连接，显示这台假设备的身份，并标明"演示"
+            tag = t("demo_tag")
+            self.a1_status.value = " · ".join(
+                [
+                    "A1",
+                    t("connected"),
+                    self.state.get("a1_name") or "A1-Demo",
+                    self.state.get("a1_version") or "",
+                    self.state.get("a1_ip") or "",
+                    tag,
+                ]
+            )
+            self.a1_status.color = GREEN
+            self.m1_status.value = " · ".join(
+                ["M1", t("connected"), "M1-Demo", "0.9.27-community", "10.0.0.1", tag]
+            )
+            self.m1_status.color = GREEN
+            return
         dev = self.state.get("dev") or {}
         a1 = dev.get("a1") or {}
         m1 = dev.get("m1") or {}
@@ -291,6 +310,9 @@ class SettingsView(ft.Column):
     def _on_demo(self, e):
         """演示模式是整机行为：一开一关都按新数据源重建整个界面。"""
         self.state["demo_mode"] = not bool(self.state.get("demo_mode", False))
+        seed = self.state.get("demo_seed")
+        if self.state["demo_mode"] and callable(seed):
+            seed()          # 灌一台完整的假设备，别让界面停在"全 0"
         rebuild = self.state.get("rebuild")
         if rebuild:
             rebuild()

@@ -123,6 +123,7 @@ STR = {
         "hist_note_off": "M1 未连接，暂无历史数据。M1 接入后曲线将自动显示。",
         "hist_sampling": "正在采样，累计 3 个数据点后开始绘制。数据由应用自行记录，每 2 秒一条，仅保留最近 1 小时；固件不存储历史数据。",
         "hist_peak": "峰值浓度 {n} μg/m³",
+        "hist_note_demo": "演示模式下这条曲线是模拟生成的，不代表任何真实读数；关闭演示模式后恢复为设备实测采样。",
         # ---- 设置 ----
         "settings_title": "设置",
         "link_m1": "与 M1 联动",
@@ -147,6 +148,7 @@ STR = {
         "demo_mode": "演示模式",
         "demo_mode_desc": "开启后界面使用模拟数据展示动画效果；关闭后仅显示设备真实读数。",
         "demo_badge": "演示模式 · 数据为模拟值",
+        "demo_tag": "演示",
         "m1_lock_note": "M1 未连接时自动调速保持锁定，仅可使用手动模式。",
         "language": "语言",
         "language_desc": "界面显示语言",
@@ -282,6 +284,7 @@ STR = {
         "hist_note_off": "M1 is not connected, so there is no history data. The chart will appear automatically once M1 is back online.",
         "hist_sampling": "Sampling in progress. Drawing starts after 3 data points. Data is recorded by the app (one point every 2 s, last hour only); the firmware stores no history.",
         "hist_peak": "Peak {n} μg/m³",
+        "hist_note_demo": "In demo mode this chart is generated from simulated data and does not represent any real reading. Turning demo mode off restores charts built from actual device samples.",
         # ---- settings ----
         "settings_title": "Settings",
         "link_m1": "Link with M1",
@@ -306,6 +309,7 @@ STR = {
         "demo_mode": "Demo mode",
         "demo_mode_desc": "When enabled, the interface uses simulated data to demonstrate animations. When disabled, only real device readings are shown.",
         "demo_badge": "Demo mode · simulated readings",
+        "demo_tag": "demo",
         "m1_lock_note": "While M1 is not connected, auto speed regulation remains locked and manual mode is the only option.",
         "language": "Language",
         "language_desc": "Interface language",

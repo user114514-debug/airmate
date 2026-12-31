@@ -930,9 +930,29 @@ class HomeView(ft.Column):
                 if not self.state.get("online"):
                     continue
                 if self.state.get("demo_mode", False):
-                    base = float(self.state.get("pm25") or 18.0)
+                    s = self.state
+                    base = float(s.get("pm25") or 24.0)
                     pm = max(3.0, min(380.0, base + random.uniform(-10, 24)))
-                    await self._apply_reading(pm)
+                    aqi = int(pm25_to_aqi(pm))
+                    s["pm25"] = pm
+                    s["aqi"] = aqi
+                    # 风速：模拟一台按 AQI 自行调档的固件
+                    s["hw_speed"] = int(self._mock_hw_speed(aqi))
+                    # 滤芯：按演示时长缓慢下降（每小时 2%，最低 5%）
+                    elapsed = max(0.0, time.time() - float(s.get("demo_t0") or time.time()))
+                    s["filter_percent"] = int(max(5, 78 - elapsed / 3600 * 2))
+                    s["filter_hours"] = int(320 + elapsed / 60)
+                    # M1：PM2.5 与 AQI 卡同源，其余读数只做轻微漂移
+                    m1d = dict(s.get("m1") or {})
+                    m1d["pm25"] = round(pm, 1)
+                    m1d["co2"] = round(560 + min(180.0, pm * 1.2), 1)
+                    m1d["temp"] = round(26.4 + random.uniform(-0.3, 0.3), 1)
+                    m1d["humidity"] = round(55.0 + random.uniform(-2, 2), 1)
+                    m1d["sensor_valid"] = True
+                    m1d["ts"] = time.time()
+                    s["m1"] = m1d
+                    s["last_update"] = time.time()
+                    await self._sync_frame()
                     continue
                 await self._sync_frame()
             except Exception:
@@ -944,14 +964,68 @@ class HomeView(ft.Column):
         return key in (dev.get("pending") or {})
 
     def _send(self, action: str, params=None, pending=None) -> bool:
-        """所有控件动作的唯一出口：发真命令给固件，成功只代表"已下发"。"""
+        """所有控件动作的唯一出口：发真命令给固件，成功只代表"已下发"。
+
+        演示模式下不碰网络，改由 _demo_apply 写进本地那台假设备，
+        界面照样有反应，但一条命令都不会发出去。
+        """
+        if self.state.get("demo_mode"):
+            self._demo_apply(action, params or {})
+            return True
         link = self.state.get("link")
         if link is None:
             return False
-        if self.state.get("demo_mode"):
-            return False
         link.send_a1(action, params, pending)
         return True
+
+    def _demo_apply(self, action: str, params: dict):
+        """演示模式用的本地假固件：按官方动作名把命令落到 STATE。
+
+        只处理界面会发的那几个动作，语义对齐 A1 固件；不认识的动作静默忽略。
+        """
+        s = self.state
+        if action == "fan.set":
+            if "on" in params:
+                s["power"] = bool(params["on"])
+                s["fan_state"] = "on" if s["power"] else "off"
+            if "speed" in params:
+                sp = max(0, min(100, int(params["speed"])))
+                s["speed"] = sp
+                s["last_manual_speed"] = sp
+            if "mode" in params:
+                s["mode"] = str(params["mode"])
+        elif action == "fan.mode.set":
+            s["mode"] = str(params.get("mode") or s.get("mode") or "manual")
+        elif action == "fan.mode.toggle":
+            s["mode"] = "manual" if s.get("mode") == "auto" else "auto"
+        elif action == "light.set":
+            if "enabled" in params:
+                s["led_on"] = bool(params["enabled"])
+            if "always_on" in params:
+                s["led_always_on"] = bool(params["always_on"])
+            if "brightness" in params:
+                s["led_brightness"] = max(0, min(100, int(params["brightness"])))
+            col = params.get("color")
+            if isinstance(col, dict):
+                r, g, b = (int(col.get(k, 0)) & 255 for k in ("r", "g", "b"))
+                s["led_color"] = f"#{r:02X}{g:02X}{b:02X}"
+        elif action == "light_effect.select":
+            if "effect" in params:
+                s["led_effect"] = int(params["effect"])
+        elif action == "light_effect.next":
+            s["led_effect"] = (int(s.get("led_effect") or 0) + 1) % 6
+        elif action == "child_lock.set":
+            for k in ("enabled", "on", "locked"):
+                if k in params:
+                    s["child_lock"] = bool(params[k])
+        elif action.startswith("night.set"):
+            for k in ("enabled", "on", "night", "active"):
+                if k in params:
+                    s["night"] = bool(params[k])
+        elif action == "filter.reset":
+            s["filter_percent"] = 100
+            s["filter_hours"] = 0
+            s["filter_due"] = False
 
     def _dev_conf(self, key: str) -> dict:
         dev = (self.state.get("dev") or {}).get("a1") or {}
@@ -962,7 +1036,11 @@ class HomeView(ft.Column):
         """开关类动作：读设备自己报的结构，只翻布尔键，再把整份写回去。
 
         字段名不猜——用的就是 /night.get、/light_effect.get 返回的那份键。
+        演示模式下没有真实配置结构，直接按 enabled 写进假设备。
         """
+        if self.state.get("demo_mode"):
+            self._send(action, {"enabled": value})
+            return True
         conf = self._dev_conf(conf_key)
         if not conf:
             return False
@@ -1032,7 +1110,18 @@ class HomeView(ft.Column):
         elif not getattr(self, "_no_data", False):
             self._apply_no_data()
 
-        # 滤芯
+        # 滤芯 / 灯环 / 童锁 / 夜间
+        self._sync_aux()
+
+        try:
+            self.page_ref.update()
+        except Exception:
+            pass
+
+
+    def _sync_aux(self):
+        """滤芯 / 灯环 / 童锁 / 夜间：只回填数值和开关状态，是否 update 由调用方决定。"""
+        s = self.state
         f = int(s.get("filter_percent") or 0)
         if f != self._filter_last:
             self._filter_last = f
@@ -1042,9 +1131,7 @@ class HomeView(ft.Column):
                 "filter_hours_short", n=int(s.get("filter_hours") or 0)
             )
             self._sync_filter_warn()
-            self.page_ref.update()
 
-        # 灯环
         led_on = bool(s.get("led_on"))
         if led_on != bool(self.led_switch.value):
             self.led_switch.value = led_on
@@ -1055,19 +1142,12 @@ class HomeView(ft.Column):
             self.bright_slider.value = float(br)
             self.bright_text.value = f"{br}%"
 
-        # 童锁 / 夜间
         lock = bool(s.get("child_lock"))
         if lock != bool(self.lock_switch.value):
             self.lock_switch.value = lock
         night = bool(s.get("night"))
         if night != bool(self.night_switch.value):
             self.night_switch.value = night
-
-        try:
-            self.page_ref.update()
-        except Exception:
-            pass
-
 
     async def _apply_reading(self, pm: float):
         if getattr(self, "_no_data", False):

@@ -449,6 +449,10 @@ class Link:
 
     # ---------- 轮询 ----------
     def _poll_a1(self):
+        # 演示模式：完全不碰网络，STATE 里那台假设备由 home 的演示循环推进
+        if self.state.get("demo_mode"):
+            self._sync()
+            return
         d = self._dev("a1")
         if self.a1 is None:
             if d.get("ok"):
@@ -485,6 +489,9 @@ class Link:
         self._sync()
 
     def _poll_m1(self):
+        if self.state.get("demo_mode"):
+            self._sync()
+            return
         d = self._dev("m1")
         if self.m1 is None:
             d["ok"] = False

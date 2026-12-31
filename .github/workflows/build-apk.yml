@@ -1,10 +1,11 @@
 name: build-apk
 
-# 手机端 APK 放在云端打：本机没装 Flutter / Android SDK，runner 上都有。
-# 结构照 WOLink 那份跑通过的经验来：JDK 17 + 接受 SDK 许可 + 一条 flet build。
-# 如果第一次跑被平台 SIGTERM 掐断（flet 自己下 Flutter SDK 那步又慢又占内存），
-# 就按 WOLink 的解法补一个 subosito/flutter-action@v2 预装 Flutter，
-# 版本填日志里 flet 要求的那一个，它检测到版本匹配就不再自己下了。
+# 手机端 APK 在云端打：本机没有 Flutter / Android SDK。
+# 结构照 lt.bat 和 WOLink 那两份跑通过的经验：
+#   · JDK 17 + 接受 Android 许可
+#   · pip install 和 flet build 都用 nick-fields/retry 包住（网络抖动 / 平台 SIGTERM 都能自己重来）
+#   · build 前先 rm -rf build .flet，避免上一次的残留进来
+#   · 先 find 到 app-release.apk 再拷到仓库根，上传单个文件比通配符稳
 
 on:
   workflow_dispatch:
@@ -32,42 +33,58 @@ jobs:
       - name: 拉取代码
         uses: actions/checkout@v4
 
+      - name: 安装 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: 安装 JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: 接受 Android SDK 许可证
+      - name: 接受 Android 许可
         run: |
-          yes | "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: 安装 flet（版本必须和 pyproject 锁的一致）
-        run: |
-          python -m pip install --upgrade pip
-          pip install "flet==1.0.1"
-          pip install "flet-cli==1.0.1" || pip install flet-cli
-          flet --version
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 8
+          max_attempts: 3
+          retry_on: error
+          command: |
+            python -m pip install --upgrade pip
+            pip install "flet==1.0.1"
+            pip install "flet-cli==1.0.1" || pip install flet-cli
+            flet --version
 
       - name: 打包 APK
-        run: flet build apk --yes --verbose
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 45
+          max_attempts: 2
+          retry_on: error
+          command: |
+            rm -rf build/ .flet/
+            flet build apk --yes --verbose
+            APK=$(find build -name "app-release.apk" -type f 2>/dev/null | head -1)
+            echo "APK: $APK"
+            if [ -n "$APK" ]; then
+              cp "$APK" "$GITHUB_WORKSPACE/app-release.apk"
+              ls -lh "$GITHUB_WORKSPACE/app-release.apk"
+            else
+              echo "没找到 app-release.apk，列一下 build 里都有什么："
+              find build -name "*.apk" -type f 2>/dev/null
+              exit 1
+            fi
 
-      - name: 看看产物
-        run: |
-          echo "--- build/ 下的 apk ---"
-          find build -name '*.apk' -printf "%p  %k KB\n"
-
-      - name: 上传产物
+      - name: 上传 APK
         uses: actions/upload-artifact@v4
         with:
           name: airmate-apk
-          path: |
-            build/apk/*.apk
-            build/**/*.apk
+          path: app-release.apk
           if-no-files-found: error
           retention-days: 30

@@ -1,0 +1,35 @@
+[project]
+name = "airmate"
+version = "0.1.0"
+description = "斐讯悟净 A1 净化器 + 悟空 M1 检测仪的自写遥控器"
+requires-python = ">=3.10"
+dependencies = [
+    "flet==1.0.1",
+    "httpx>=0.27",
+]
+
+[tool.flet]
+org = "io.airmate"
+product = "airmate"
+company = "airmate"
+copyright = "Copyright (C) 2027 airmate"
+
+[tool.flet.app]
+path = "."
+exclude = [
+    "tools",
+    "_shots",
+    ".venv",
+    "__pycache__",
+    "*.log",
+    "config.json",
+]
+
+[tool.flet.android]
+min_sdk_version = 24
+target_sdk_version = 34
+
+# 设备和 App 之间是局域网明文 HTTP，Android 9+ 默认会拦掉，
+# 不开这个开关打出来的 APK 一条请求都发不出去。
+[tool.flet.android.manifest_application]
+usesCleartextTraffic = "true"

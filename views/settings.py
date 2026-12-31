@@ -1,0 +1,327 @@
+"""设置页：联动、动效、语言、设备信息（接真机后写配置）。"""
+
+from __future__ import annotations
+
+import asyncio
+
+import flet as ft
+
+from i18n import lang, set_lang, t
+from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB
+
+GREEN = "#1F8A5B"
+RED = "#B3261E"
+
+
+class SettingsView(ft.Column):
+    def __init__(self, page: ft.Page, state: dict):
+        super().__init__(spacing=14, scroll=ft.ScrollMode.AUTO, expand=True)
+        self.page_ref = page
+        self.state = state
+        self.gen = state.get("ui_gen", 0)
+
+        # ---- 联动 ----
+        settings_card = ft.Container(
+            bgcolor=CARD_BG,
+            border_radius=CARD_RADIUS,
+            padding=ft.Padding.symmetric(horizontal=18, vertical=6),
+            shadow=[SHADOW_SOFT],
+            content=ft.Column(
+                spacing=2,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text(t("link_m1"), size=14, color=TEXT_MAIN),
+                                    ft.Text(
+                                        t("link_m1_desc"), size=11, color=TEXT_SUB
+                                    ),
+                                ],
+                            ),
+                            ft.Switch(
+                                value=state.get("link_m1", True),
+                                active_color=GREEN,
+                                on_change=lambda e: self._on_switch("link_m1", e),
+                            ),
+                        ],
+                    )
+                ],
+            ),
+        )
+
+        # ---- 动效 ----
+        self.num_style_label = ft.Text(
+            t(
+                {
+                    "tween": "motion_hint_smooth",
+                    "odometer": "motion_hint_odometer",
+                    "none": "motion_hint_off",
+                }.get(state.get("num_style", "tween"), "motion_hint_smooth")
+            ),
+            size=11,
+            color=TEXT_SUB,
+        )
+        num_seg = ft.SegmentedButton(
+            selected=[state.get("num_style", "tween")],
+            segments=[
+                ft.Segment(value="tween", label=ft.Text(t("motion_smooth"))),
+                ft.Segment(value="odometer", label=ft.Text(t("motion_odometer"))),
+                ft.Segment(value="none", label=ft.Text(t("motion_off"))),
+            ],
+            on_change=self._on_num_style,
+        )
+        style_card = ft.Container(
+            bgcolor=CARD_BG,
+            border_radius=CARD_RADIUS,
+            padding=16,
+            shadow=[SHADOW_SOFT],
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text(t("motion"), size=13, color=TEXT_SUB),
+                    self.num_style_label,
+                    num_seg,
+                ],
+            ),
+        )
+
+        # ---- 语言 ----
+        lang_seg = ft.SegmentedButton(
+            selected=[lang()],
+            segments=[
+                ft.Segment(value="zh", label=ft.Text("中文")),
+                ft.Segment(value="en", label=ft.Text("English")),
+            ],
+            on_change=self._on_lang,
+        )
+        lang_card = ft.Container(
+            bgcolor=CARD_BG,
+            border_radius=CARD_RADIUS,
+            padding=16,
+            shadow=[SHADOW_SOFT],
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text(t("language"), size=13, color=TEXT_SUB),
+                    ft.Text(t("language_desc"), size=11, color=TEXT_SUB),
+                    lang_seg,
+                ],
+            ),
+        )
+
+        # ---- 设备（真实状态 + 可改地址）----
+        dev = state.get("dev") or {}
+        a1 = dev.get("a1") or {}
+        m1d = dev.get("m1") or {}
+        self.a1_status = ft.Text("", size=13, color=TEXT_MAIN)
+        self.m1_status = ft.Text("", size=13, color=TEXT_MAIN)
+        self.a1_field = ft.TextField(
+            label=t("a1_addr"),
+            hint_text=t("a1_addr_hint"),
+            value=a1.get("host") or "",
+            dense=True,
+            text_size=13,
+            border_radius=10,
+        )
+        self.m1_field = ft.TextField(
+            label=t("m1_addr"),
+            hint_text=t("m1_addr_hint"),
+            value=m1d.get("host") or "",
+            dense=True,
+            text_size=13,
+            border_radius=10,
+        )
+        self.save_note = ft.Text("", size=11, color=TEXT_SUB)
+        self.save_btn = ft.FilledButton(
+            content=ft.Text(t("save_connect"), size=13),
+            on_click=self._save_hosts,
+            style=ft.ButtonStyle(
+                bgcolor=GREEN,
+                color="#FFFFFF",
+                shape=ft.RoundedRectangleBorder(radius=10),
+            ),
+        )
+
+        device_card = ft.Container(
+            bgcolor=CARD_BG,
+            border_radius=CARD_RADIUS,
+            padding=16,
+            shadow=[SHADOW_SOFT],
+            content=ft.Column(
+                spacing=10,
+                controls=[
+                    ft.Text(t("device"), size=13, color=TEXT_SUB),
+                    self.a1_status,
+                    self.a1_field,
+                    self.m1_status,
+                    self.m1_field,
+                    ft.Row([self.save_btn]),
+                    self.save_note,
+                    ft.Text(t("m1_lock_note"), size=11, color=TEXT_SUB),
+                ],
+            ),
+        )
+        self._refresh_dev_text()
+        page.run_task(self._watch_dev)
+
+        # ---- 演示模式（整卡可点，右侧是自绘开关，避免 Switch 命中不稳）----
+        demo_on = bool(state.get("demo_mode", False))
+        demo_track = ft.Container(
+            width=52,
+            height=30,
+            border_radius=999,
+            bgcolor=GREEN if demo_on else "#D5DAE3",
+            alignment=ft.Alignment.CENTER_RIGHT if demo_on else ft.Alignment.CENTER_LEFT,
+            padding=ft.Padding.symmetric(horizontal=3),
+            animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
+            content=ft.Container(
+                width=24, height=24, border_radius=999, bgcolor="#FFFFFF"
+            ),
+        )
+        demo_card = ft.Container(
+            bgcolor=CARD_BG,
+            border_radius=CARD_RADIUS,
+            padding=ft.Padding.symmetric(horizontal=18, vertical=16),
+            shadow=[SHADOW_SOFT],
+            on_click=self._on_demo,
+            content=ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Column(
+                        spacing=3,
+                        expand=True,
+                        controls=[
+                            ft.Text(t("demo_mode"), size=14, color=TEXT_MAIN),
+                            ft.Text(t("demo_mode_desc"), size=11, color=TEXT_SUB),
+                        ],
+                    ),
+                    demo_track,
+                ],
+            ),
+        )
+
+        self.controls = [
+            ft.Text(t("settings_title"), size=20, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+            settings_card,
+            style_card,
+            lang_card,
+            device_card,
+            demo_card,
+        ]
+
+    @staticmethod
+    def _switch_value(e) -> bool:
+        """Switch 的 on_change 里 e.control.value 有时还是旧值，e.data 才是新状态。"""
+        val = getattr(e, "data", None)
+        if val is None:
+            val = getattr(e.control, "value", False)
+        if isinstance(val, str):
+            return val.strip().lower() == "true"
+        return bool(val)
+
+    def _on_switch(self, key: str, e):
+        self.state[key] = self._switch_value(e)
+
+    # ---------- 设备地址 ----------
+    def _refresh_dev_text(self):
+        dev = self.state.get("dev") or {}
+        a1 = dev.get("a1") or {}
+        m1 = dev.get("m1") or {}
+        if a1.get("ok"):
+            st = a1.get("st") or {}
+            bits = [
+                "A1",
+                t("connected"),
+                st.get("name") or "",
+                st.get("version") or "",
+                st.get("ip") or a1.get("host") or "",
+            ]
+            self.a1_status.value = " · ".join([b for b in bits if b])
+            self.a1_status.color = GREEN
+        else:
+            err = a1.get("err") or ""
+            self.a1_status.value = f"A1 · {t('disconnected')}" + (
+                f" · {err}" if err else ""
+            )
+            self.a1_status.color = RED
+        if m1.get("ok"):
+            st = m1.get("st") or {}
+            bits = [
+                "M1",
+                t("connected"),
+                st.get("name") or "",
+                st.get("version") or "",
+                st.get("ip") or m1.get("host") or "",
+            ]
+            self.m1_status.value = " · ".join([b for b in bits if b])
+            self.m1_status.color = GREEN
+        else:
+            err = m1.get("err") or ""
+            self.m1_status.value = f"M1 · {t('disconnected')}" + (
+                f" · {err}" if err else ""
+            )
+            self.m1_status.color = RED
+
+    def _save_hosts(self, e):
+        save = self.state.get("save_hosts")
+        if not callable(save):
+            self.save_note.value = t("save_failed")
+            self.save_note.color = RED
+            self.page_ref.update()
+            return
+        save(self.a1_field.value or "", "", self.m1_field.value or "", "")
+        self.save_note.value = t("saved_probing")
+        self.save_note.color = TEXT_SUB
+        self.page_ref.update()
+
+    async def _watch_dev(self):
+        while self.state.get("ui_gen", 0) == self.gen:
+            await asyncio.sleep(1.0)
+            try:
+                self._refresh_dev_text()
+                self.page_ref.update()
+            except Exception:
+                pass
+
+    def _on_demo(self, e):
+        """演示模式是整机行为：一开一关都按新数据源重建整个界面。"""
+        self.state["demo_mode"] = not bool(self.state.get("demo_mode", False))
+        rebuild = self.state.get("rebuild")
+        if rebuild:
+            rebuild()
+        else:
+            self.page_ref.update()
+
+    def _on_lang(self, e):
+        sel = e.control.selected
+        code = sel[0] if isinstance(sel, (list, tuple, set)) else str(sel)
+        if isinstance(sel, set):
+            code = list(sel)[0]
+        if code == lang():
+            return
+        set_lang(code)
+        self.state["lang"] = code
+        # 整个界面按新语言重建（main 里注入的回调）
+        rebuild = self.state.get("rebuild")
+        if rebuild:
+            rebuild()
+
+    def _on_num_style(self, e):
+        sel = e.control.selected
+        style = sel[0] if isinstance(sel, (list, tuple, set)) else str(sel)
+        if isinstance(sel, set):
+            style = list(sel)[0]
+        self.state["num_style"] = style
+        self.num_style_label.value = t(
+            {
+                "tween": "motion_hint_smooth",
+                "odometer": "motion_hint_odometer",
+                "none": "motion_hint_off",
+            }.get(style, "motion_hint_smooth")
+        )
+        self.page_ref.update()

@@ -1,0 +1,610 @@
+"""airmate 通信层 —— 斐讯社区固件（phicomm-io/iotcloud-community-firmware）HTTP API。
+
+只按官方源码核实过的契约实现，不猜动作名。
+
+信封
+    POST /api/v1/command  {"request_id","action","params"}
+      -> {"request_id","code","message","data"}
+    code 取 ok / accepted；失败 invalid_params / unsupported / busy /
+    conflict / storage_error。写操作必须带唯一 request_id。
+
+读状态
+    GET /api/v1/status  -> status.get 的 full 视图（含 filter / ssid / ip）
+
+线格式（两套）
+    v0.9.27 = JSON（application/json）
+    v1.0.0  = MessagePack（application/msgpack，不做 JSON 降级）
+    第一次请求按响应 Content-Type 判定，之后固定用同一套。
+
+认证
+    设了网页密码后走 Basic，用户名固定 admin。
+
+A1 动作（源码 svc_capability_actions + service_product_mp.inc 核实）
+    fan.set             {on?, speed? 0-100, mode? auto|manual}
+    fan.mode.set        {mode}
+    fan.mode.toggle     {}
+    light.set           {enabled?, always_on?, brightness? 0-100, color?{r,g,b} 0-255}
+    light_always.set    {enabled}
+    child_lock.set      {enabled}
+    light_effect.select {effect 0-5}   light_effect.next {}   light_effect.get {}
+    filter.get {}       filter.reset {}   filter.set {lifetime_hours 1-20000}
+    night.get {}        night.set {...}   sensors.average.get {}
+    system.reboot {}    status.get {}     capabilities.get {}  config.get {}
+
+status 关键字段（device_status.c encode_a1 核实）
+    fan_on, speed(设定值), percentage(实际风速), applied_speed,
+    fan_mode(auto|manual), fan_state(off|idle|running), auto_max_speed,
+    led_enabled, led_visible, led_always_on, brightness(0-255),
+    red/green/blue(0-255), child_lock,
+    sensors{valid, pm25, formaldehyde, temperature, humidity, co2},
+    filter{remaining_percent, lifetime_hours, used_seconds, replacement_due},
+    name, version, device_id, ip, ssid, ap_active
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+
+import httpx
+
+from aqi import pm25_to_aqi
+
+try:
+    import msgpack  # 只跑 JSON 固件时可以不装
+except Exception:  # pragma: no cover
+    msgpack = None
+
+
+JSON = "json"
+MP = "msgpack"
+
+_ACCEPT = (
+    "application/msgpack, application/json" if msgpack is not None else "application/json"
+)
+
+_CODE_TEXT = {
+    "invalid_params": "固件不接受这些参数",
+    "unsupported": "固件不支持这个动作",
+    "busy": "设备正忙，稍后再试",
+    "conflict": "状态已经变了，已重新读取",
+    "storage_error": "设备写配置失败",
+    "unauthorized": "设备网页密码不对",
+    "not_found": "设备上没有这个接口",
+}
+
+
+class DeviceError(Exception):
+    """给界面看的错误：只带中文短句，不暴露地址和堆栈。"""
+
+    def __init__(self, message: str, kind: str = "net"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
+
+
+class DeviceClient:
+    """一台设备的 HTTP 客户端（A1 与 M1 同一套固件，类复用）。"""
+
+    def __init__(
+        self,
+        host: str,
+        port: int = 80,
+        password: str | None = None,
+        timeout: float = 4.0,
+    ):
+        self.host = host.strip()
+        self.port = int(port or 80)
+        self.password = (password or "").strip() or None
+        self.timeout = timeout
+        self.wire: str | None = None
+        self.meta: dict = {}
+        self._lock = threading.Lock()
+
+    # ---------- 底层 ----------
+    @property
+    def base(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def _auth(self):
+        return ("admin", self.password) if self.password else None
+
+    def _decode(self, resp) -> dict:
+        ctype = (resp.headers.get("content-type") or "").lower()
+        raw = resp.content
+        if ctype.startswith("text/html"):
+            raise DeviceError("这个地址不是设备，像是路由器或普通网页", "format")
+        if "msgpack" in ctype:
+            if msgpack is None:
+                raise DeviceError("这台固件用 MessagePack，缺 msgpack 库", "format")
+            try:
+                return msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            except Exception:
+                raise DeviceError("设备返回的数据看不懂", "format")
+        if ctype.startswith("application/json") or ctype.startswith("text/"):
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except Exception:
+                raise DeviceError("设备返回的数据看不懂", "format")
+        # 没给 Content-Type：先当 JSON，再当 MessagePack
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            pass
+        if msgpack is not None:
+            try:
+                return msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            except Exception:
+                pass
+        raise DeviceError("设备返回的数据看不懂", "format")
+
+    def _encode(self, payload: dict):
+        if self.wire == MP:
+            if msgpack is None:
+                raise DeviceError("这台固件用 MessagePack，缺 msgpack 库", "format")
+            return msgpack.packb(payload, use_bin_type=True), "application/msgpack"
+        return json.dumps(payload).encode("utf-8"), "application/json"
+
+    def _send(self, method: str, path: str, payload: dict | None = None):
+        headers = {"Accept": _ACCEPT}
+        body = None
+        if payload is not None:
+            body, ctype = self._encode(payload)
+            headers["Content-Type"] = ctype
+        try:
+            resp = httpx.request(
+                method,
+                f"{self.base}{path}",
+                content=body,
+                headers=headers,
+                auth=self._auth(),
+                timeout=self.timeout,
+            )
+        except httpx.TimeoutException:
+            raise DeviceError("设备没响应，检查是不是同一个局域网")
+        except httpx.HTTPError:
+            raise DeviceError("连不上设备，检查 IP 和电源")
+        if resp.status_code == 401:
+            raise DeviceError("设备网页密码不对", "auth")
+        if resp.status_code == 403:
+            raise DeviceError("设备拒绝了这次请求", "refused")
+        return resp
+
+    @staticmethod
+    def _unwrap(payload):
+        """命令/查询的回包可能带信封，也可能直接是 data 本体。"""
+        if isinstance(payload, dict) and ("code" in payload or "data" in payload):
+            code = payload.get("code")
+            if code not in (None, "ok", "accepted"):
+                raise DeviceError(_CODE_TEXT.get(code, "设备没有接受这条命令"), code)
+            data = payload.get("data")
+            return payload if data is None else data
+        return payload
+
+    # ---------- 探测 ----------
+    def probe(self) -> dict:
+        """读一次 status：定线格式、拿设备身份。失败抛 DeviceError。"""
+        with self._lock:
+            resp = self._send("GET", "/api/v1/status")
+            if resp.status_code == 404:
+                raise DeviceError("这个地址上没有固件接口", "format")
+            if resp.status_code >= 400:
+                raise DeviceError("设备返回了错误，稍后再试", "format")
+            ctype = (resp.headers.get("content-type") or "").lower()
+            self.wire = MP if "msgpack" in ctype else JSON
+            data = self._unwrap(self._decode(resp))
+            self.meta = data if isinstance(data, dict) else {}
+            return self.meta
+
+    # ---------- 读 ----------
+    def status(self) -> dict:
+        resp = self._send("GET", "/api/v1/status")
+        if resp.status_code >= 400:
+            raise DeviceError("设备返回了错误，稍后再试", "format")
+        data = self._unwrap(self._decode(resp))
+        if not isinstance(data, dict):
+            raise DeviceError("设备返回的数据看不懂", "format")
+        return data
+
+    def capabilities(self) -> dict:
+        resp = self._send("GET", "/api/v1/capabilities")
+        if resp.status_code >= 400:
+            raise DeviceError("设备返回了错误，稍后再试", "format")
+        data = self._unwrap(self._decode(resp))
+        return data if isinstance(data, dict) else {}
+
+    def config(self) -> dict:
+        resp = self._send("GET", "/api/v1/config")
+        if resp.status_code >= 400:
+            raise DeviceError("设备返回了错误，稍后再试", "format")
+        data = self._unwrap(self._decode(resp))
+        return data if isinstance(data, dict) else {}
+
+    # ---------- 写 ----------
+    def command(self, action: str, params: dict | None = None, request_id: str | None = None):
+        body = {
+            "request_id": request_id or uuid.uuid4().hex,
+            "action": action,
+            "params": params or {},
+        }
+        resp = self._send("POST", "/api/v1/command", body)
+        if resp.status_code >= 400:
+            raise DeviceError("设备返回了错误，稍后再试", "format")
+        payload = self._decode(resp)
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if code not in (None, "ok", "accepted"):
+            raise DeviceError(_CODE_TEXT.get(code, "设备没有接受这条命令"), str(code))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    # ---------- A1 语义 ----------
+    def set_power(self, on: bool):
+        return self.command("fan.set", {"on": bool(on)})
+
+    def set_speed(self, percent: int):
+        """手动风速。0-100。自动模式下不要调，固件自己算。"""
+        return self.command("fan.set", {"speed": max(0, min(100, int(percent)))})
+
+    def set_mode(self, mode: str):
+        return self.command(
+            "fan.mode.set", {"mode": "auto" if mode == "auto" else "manual"}
+        )
+
+    def toggle_mode(self):
+        return self.command("fan.mode.toggle")
+
+    def set_light(
+        self,
+        enabled: bool | None = None,
+        always_on: bool | None = None,
+        brightness: int | None = None,
+        color: tuple[int, int, int] | None = None,
+    ):
+        params: dict = {}
+        if enabled is not None:
+            params["enabled"] = bool(enabled)
+        if always_on is not None:
+            params["always_on"] = bool(always_on)
+        if brightness is not None:
+            params["brightness"] = max(0, min(100, int(brightness)))
+        if color is not None:
+            r, g, b = color
+            params["color"] = {
+                "r": max(0, min(255, int(r))),
+                "g": max(0, min(255, int(g))),
+                "b": max(0, min(255, int(b))),
+            }
+        if not params:
+            raise DeviceError("没有要下发的灯光参数", "invalid_params")
+        return self.command("light.set", params)
+
+    def set_light_always(self, on: bool):
+        return self.command("light_always.set", {"enabled": bool(on)})
+
+    def set_child_lock(self, on: bool):
+        return self.command("child_lock.set", {"enabled": bool(on)})
+
+    def select_effect(self, effect: int):
+        return self.command(
+            "light_effect.select", {"effect": max(0, min(5, int(effect)))}
+        )
+
+    def next_effect(self):
+        return self.command("light_effect.next")
+
+    def effect(self) -> dict:
+        return self.command("light_effect.get")
+
+    def filter_info(self) -> dict:
+        return self.command("filter.get")
+
+    def reset_filter(self):
+        return self.command("filter.reset")
+
+    def set_filter_life(self, hours: int):
+        return self.command(
+            "filter.set", {"lifetime_hours": max(1, min(20000, int(hours)))}
+        )
+
+    def night(self) -> dict:
+        return self.command("night.get")
+
+    def night_set(self, params: dict):
+        return self.command("night.set", params)
+
+    def sensors_average(self) -> dict:
+        return self.command("sensors.average.get")
+
+    def reboot(self):
+        return self.command("system.reboot")
+
+
+class Link:
+    """把设备的真实状态同步进 STATE，并把 App 的操作变成真实命令。
+
+    - 后台线程轮询（默认 2 秒），另一条线程跑命令，互不堵
+    - STATE 是唯一真源，界面只读 STATE
+    - 设备拒绝或参数不对，错误落在 dev[dev]["err"]，界面如实显示
+    """
+
+    POLL_SECONDS = 2.0
+    CONFIRM_SECONDS = 5.0
+
+    def __init__(self, state: dict):
+        self.state = state
+        self.a1: DeviceClient | None = None
+        self.m1: DeviceClient | None = None
+        self._cmds: list = []
+        self._cmd_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._wake = threading.Event()
+
+    # ---------- 配置 ----------
+    @staticmethod
+    def _split_host(host: str) -> tuple[str, int]:
+        """允许用户填 '192.168.0.1' 或 '192.168.0.1:8080'。"""
+        host = (host or "").strip()
+        if ":" in host:
+            h, _, p = host.partition(":")
+            try:
+                return h.strip(), int(p)
+            except ValueError:
+                return h.strip(), 80
+        return host, 80
+
+    def configure(
+        self,
+        a1_host: str = "",
+        a1_pw: str = "",
+        m1_host: str = "",
+        m1_pw: str = "",
+    ):
+        """换地址/密码就重建客户端（线格式要重新协商）。"""
+        a1_host, a1_port = self._split_host(a1_host)
+        m1_host, m1_port = self._split_host(m1_host)
+        if self.a1 is None or self.a1.host != a1_host or (self.a1.password or "") != (a1_pw or ""):
+            self.a1 = DeviceClient(a1_host, a1_port, a1_pw) if a1_host else None
+        if self.m1 is None or self.m1.host != m1_host or (self.m1.password or "") != (m1_pw or ""):
+            self.m1 = DeviceClient(m1_host, m1_port, m1_pw) if m1_host else None
+        dev = self.state.setdefault("dev", {})
+        dev.setdefault("a1", {})["host"] = a1_host + (f":{a1_port}" if a1_port != 80 else "")
+        dev.setdefault("m1", {})["host"] = m1_host + (f":{m1_port}" if m1_port != 80 else "")
+        self._wake.set()
+
+    def start(self):
+        if self._threads:
+            return
+        for target in (self._poll_loop, self._cmd_loop):
+            t = threading.Thread(target=target, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def nudge(self):
+        """把轮询线程从睡眠里叫醒，立刻拉一次。
+
+        手机息屏 / 切后台时 Python 线程会被系统冻住，回来以后数据可能已经过期；
+        界面检测到"很久没刷新"就调这个，比等下一个 2 秒节拍快。
+        """
+        self._wake.set()
+
+    # ---------- 入队 ----------
+    def send_a1(self, action: str, params: dict | None = None, pending: tuple | None = None):
+        self._enqueue("a1", action, params, pending)
+
+    def send_m1(self, action: str, params: dict | None = None, pending: tuple | None = None):
+        self._enqueue("m1", action, params, pending)
+
+    def _enqueue(self, dev: str, action: str, params, pending):
+        with self._cmd_lock:
+            if len(self._cmds) > 24:  # 用户猛拖滑块时别无限堆
+                return
+            self._cmds.append((dev, action, params, pending))
+
+    # ---------- 线程 ----------
+    def _dev(self, key: str) -> dict:
+        return self.state.setdefault("dev", {}).setdefault(key, {})
+
+    def _poll_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._poll_a1()
+                self._poll_m1()
+            except Exception:
+                pass
+            self._wake.wait(self.POLL_SECONDS)
+            self._wake.clear()
+
+    def _cmd_loop(self):
+        while not self._stop.is_set():
+            with self._cmd_lock:
+                job = self._cmds.pop(0) if self._cmds else None
+            if job is None:
+                time.sleep(0.05)
+                continue
+            dev, action, params, pending = job
+            client = self.a1 if dev == "a1" else self.m1
+            if client is None:
+                continue
+            d = self._dev(dev)
+            if pending:
+                key, target = pending
+                d.setdefault("pending", {})[key] = {"target": target, "ts": time.time()}
+            try:
+                client.command(action, params)
+                d["err"] = ""
+                d["err_ts"] = 0.0
+            except DeviceError as e:
+                d["err"] = e.message
+                d["err_ts"] = time.time()
+                if pending:
+                    d.setdefault("pending", {}).pop(pending[0], None)
+            self._wake.set()
+
+    # ---------- 轮询 ----------
+    def _poll_a1(self):
+        d = self._dev("a1")
+        if self.a1 is None:
+            if d.get("ok"):
+                d["ok"] = False
+                d["st"] = {}
+            self._sync()
+            return
+        try:
+            st = self.a1.status()
+        except DeviceError as e:
+            d["ok"] = False
+            d["err"] = e.message
+            d["err_ts"] = time.time()
+            d["st"] = {}
+            self._sync()
+            return
+        d["ok"] = True
+        d["err"] = ""
+        d["err_ts"] = 0.0
+        d["ts"] = time.time()
+        d["st"] = st
+        # 灯效 / 夜间这类配置结构不在 status 里，隔几轮拉一次（用于读-改-写）
+        self._n = getattr(self, "_n", 0) + 1
+        if self._n % 3 == 0:
+            for key, action in (("effect", "light_effect.get"), ("night", "night.get")):
+                try:
+                    d[key] = self.a1.command(action)
+                except DeviceError:
+                    pass
+        if not self.state.get("demo_mode"):
+            self._project_a1(st)
+            self._project_extra(d)
+        self._settle("a1")
+        self._sync()
+
+    def _poll_m1(self):
+        d = self._dev("m1")
+        if self.m1 is None:
+            d["ok"] = False
+            d["st"] = {}
+            self._sync()
+            return
+        try:
+            st = self.m1.status()
+        except DeviceError as e:
+            d["ok"] = False
+            d["err"] = e.message
+            d["err_ts"] = time.time()
+            d["st"] = {}
+            self._sync()
+            return
+        d["ok"] = True
+        d["err"] = ""
+        d["ts"] = time.time()
+        d["st"] = st
+        if not self.state.get("demo_mode"):
+            self._project_m1(st)
+        self._sync()
+
+    def _sync(self):
+        fn = self.state.get("sync_conn")
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    # ---------- 投影 ----------
+    def _project_a1(self, st: dict):
+        s = self.state
+        sens = st.get("sensors") or {}
+        pm = sens.get("pm25")
+        s["power"] = bool(st.get("fan_on"))
+        s["mode"] = "auto" if st.get("fan_mode") == "auto" else "manual"
+        s["speed"] = int(st.get("speed") or 0)
+        s["hw_speed"] = int(st.get("percentage") or 0)
+        s["fan_state"] = st.get("fan_state") or "off"
+        s["auto_max_speed"] = int(st.get("auto_max_speed") or 0)
+        if sens.get("valid") and isinstance(pm, (int, float)):
+            s["pm25"] = float(pm)
+            s["aqi"] = pm25_to_aqi(float(pm))
+            s["hcho"] = sens.get("formaldehyde")
+            s["temp"] = sens.get("temperature")
+            s["humidity"] = sens.get("humidity")
+            # 历史曲线是 App 自己采的样：每轮一条，留最近 1 小时
+            hist = s.setdefault("history", [])
+            hist.append(float(pm))
+            if len(hist) > 1800:
+                del hist[: len(hist) - 1800]
+        f = st.get("filter") or {}
+        if f:
+            s["filter_percent"] = int(f.get("remaining_percent") or 0)
+            s["filter_hours"] = int((f.get("used_seconds") or 0) // 3600)
+            s["filter_life_hours"] = int(f.get("lifetime_hours") or 4320)
+            s["filter_due"] = bool(f.get("replacement_due"))
+        s["led_on"] = bool(st.get("led_enabled"))
+        s["led_always_on"] = bool(st.get("led_always_on"))
+        s["led_visible"] = bool(st.get("led_visible"))
+        if st.get("brightness") is not None:
+            s["led_brightness"] = int(round(int(st["brightness"]) * 100 / 255))
+        s["led_color"] = "#%02X%02X%02X" % (
+            int(st.get("red") or 0),
+            int(st.get("green") or 0),
+            int(st.get("blue") or 0),
+        )
+        s["child_lock"] = bool(st.get("child_lock"))
+        s["a1_name"] = st.get("name") or ""
+        s["a1_version"] = st.get("version") or ""
+        s["a1_ip"] = st.get("ip") or ""
+        s["last_update"] = time.time()
+
+    def _project_extra(self, d: dict):
+        """灯效 / 夜间这类配置的真值：只用设备自己报的键，不猜字段名。"""
+        s = self.state
+        night = d.get("night")
+        if isinstance(night, dict):
+            for k in ("enabled", "on", "active", "night"):
+                if isinstance(night.get(k), bool):
+                    s["night"] = night[k]
+                    break
+        eff = d.get("effect")
+        if isinstance(eff, dict):
+            if isinstance(eff.get("effect"), int):
+                s["led_effect"] = int(eff["effect"])
+            if isinstance(eff.get("speed"), int):
+                s["led_speed"] = int(eff["speed"])
+
+    def _project_m1(self, st: dict):
+        s = self.state
+        m = s.setdefault("m1", {})
+        m["pm25"] = st.get("pm25")
+        m["hcho"] = st.get("formaldehyde")
+        m["temp"] = st.get("temperature")
+        m["humidity"] = st.get("humidity")
+        co2 = (st.get("scd40") or {}).get("co2_ppm")
+        if co2 is None:
+            cd = st.get("co2_display") or {}
+            if cd.get("mcu_data_valid"):
+                co2 = cd.get("mcu_co2_ppm")
+        m["co2"] = co2
+        m["pressure"] = (st.get("barometer") or {}).get("pressure_hpa")
+        m["sensor_valid"] = bool(st.get("sensor_valid"))
+        m["uart_ready"] = bool(st.get("uart_ready"))
+        m["ts"] = time.time()
+
+    # ---------- 确认 ----------
+    def _settle(self, dev_key: str):
+        """命令的目标值被设备确认（或超时）后清掉"确认中"。"""
+        d = self._dev(dev_key)
+        pend = d.get("pending") or {}
+        now = time.time()
+        for key, item in list(pend.items()):
+            cur = self.state.get(key)
+            target = item.get("target")
+            same = cur == target
+            if not same and isinstance(cur, (int, float)) and isinstance(target, (int, float)):
+                same = abs(float(cur) - float(target)) < 0.6
+            if same or now - item.get("ts", now) > self.CONFIRM_SECONDS:
+                pend.pop(key, None)

@@ -40,6 +40,13 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: 安装 Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: 'stable'
+          cache: true
+
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
@@ -58,8 +65,8 @@ jobs:
           retry_on: error
           command: |
             python -m pip install --upgrade pip
-            pip install "flet==1.0.1"
-            pip install "flet-cli==1.0.1" || pip install flet-cli
+            pip install "flet==1.1.2"
+            pip install "flet-cli==1.1.2" || pip install flet-cli
             flet --version
 
       - name: 打包 APK

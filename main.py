@@ -199,13 +199,17 @@ def main(page: ft.Page):
         if not host:
             return t("pair_no_host")
         try:
+            # 允许填 "192.168.0.1:8080"，端口要拆出来，否则会拼成非法 URL
+            h, port = Link._split_host(host)
             client = DeviceClient(
-                host, 80, cfg.get("a1_pw", "") if kind == "a1" else cfg.get("m1_pw", "")
+                h, port, cfg.get("a1_pw", "") if kind == "a1" else cfg.get("m1_pw", "")
             )
             client.probe()
             return ""
         except DeviceError as e:
             return e.message
+        except Exception:
+            return t("ob_failed")
 
     def demo_seed():
         """把 STATE 灌成一台完整的演示假设备。

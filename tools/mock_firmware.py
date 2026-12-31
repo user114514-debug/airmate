@@ -32,6 +32,9 @@ ST = {
     "version": "0.9.27-community",
     "device_id": "aa:bb:cc:dd:ee:ff",
     "ip": "127.0.0.1",
+    "ssid": "TestHome",
+    "wifi_connected": True,
+    "ap_active": False,
     "fan_on": True,
     "speed": 60,
     "percentage": 60,
@@ -65,6 +68,15 @@ ST = {
 }
 NIGHT = {"enabled": False, "start_minute": 1380, "end_minute": 420, "brightness": 40}
 EFFECT = {"effect": 1, "speed": 5}
+# 扫描是异步的：wifi.scan 起头，wifi.scan.get 先返回 scanning=True 若干次，再给结果
+SCAN = {"ticks": 0}
+WIFI = {"password_set": False}
+SCAN_RESULT = [
+    {"ssid": "TestHome", "rssi": -42},
+    {"ssid": "ChinaNet-8f3a", "rssi": -61},
+    {"ssid": "TP-LINK_2.4G", "rssi": -77},
+    {"ssid": "Neighbour-5G", "rssi": -88},
+]
 LOCK = threading.Lock()
 
 _INIT = json.loads(json.dumps(ST))
@@ -77,6 +89,8 @@ def reset_state():
         ST.update(json.loads(json.dumps(_INIT)))
         NIGHT.update({"enabled": False, "start_minute": 1380, "end_minute": 420, "brightness": 40})
         EFFECT.update({"effect": 1, "speed": 5})
+        SCAN["ticks"] = 0
+        WIFI["password_set"] = False
 
 
 def _sync_fan():
@@ -98,6 +112,7 @@ def do_command(action: str, params: dict) -> dict:
                     "light.set", "light_always.set", "child_lock.set",
                     "light_effect.select", "light_effect.next", "light_effect.get",
                     "filter.get", "filter.reset", "night.get", "night.set",
+                    "wifi.scan", "wifi.scan.get", "config.set", "config.get",
                 ],
             }
         if action == "fan.set":
@@ -168,6 +183,37 @@ def do_command(action: str, params: dict) -> dict:
             return dict(ST["filter"])
         if action == "sensors.average.get":
             return {"pm25": ST["sensors"]["pm25"], "sample_count": 30}
+        if action == "config.get":
+            return {
+                "ssid": ST.get("ssid") or "",
+                "wifi_password_set": bool(WIFI["password_set"]),
+                "name": ST.get("name") or "",
+                "language": "zh",
+            }
+        if action == "wifi.scan":
+            SCAN["ticks"] = 2
+            return {}
+        if action == "wifi.scan.get":
+            if SCAN["ticks"] > 0:
+                SCAN["ticks"] -= 1
+                return {"scanning": True, "networks": []}
+            return {"scanning": False, "networks": list(SCAN_RESULT)}
+        if action == "config.set":
+            section = params.get("section")
+            values = params.get("values") or {}
+            if section != "wifi":
+                raise KeyError("unsupported")
+            ssid = (values.get("ssid") or "").strip()
+            pw = values.get("password") or ""
+            # 固件语义：ssid 必填非空；密码为空=开放网络，非空需 8–63 位
+            if not ssid or (pw and not (8 <= len(pw) <= 63)):
+                raise KeyError("invalid_params")
+            ST["ssid"] = ssid
+            ST["wifi_connected"] = True
+            ST["ap_active"] = False
+            ST["ip"] = "192.168.1.88"
+            WIFI["password_set"] = bool(pw)
+            return {}
         raise KeyError(action)
 
 
@@ -202,7 +248,16 @@ class H(BaseHTTPRequestHandler):
             self._reply(do_command("capabilities.get", {}))
             return
         if path == "/api/v1/config":
-            self._reply({"wifi": {"ssid": "stub"}, "product": "a1"})
+            with LOCK:
+                self._reply(
+                    {
+                        "product": "a1",
+                        "ssid": ST.get("ssid") or "",
+                        "wifi_password_set": bool(WIFI["password_set"]),
+                        "name": ST.get("name") or "",
+                        "language": "zh",
+                    }
+                )
             return
         self._reply({"code": "not_found", "message": "no such path"}, 404)
 
@@ -227,10 +282,11 @@ class H(BaseHTTPRequestHandler):
         try:
             data = do_command(action, params)
             self._reply({"request_id": rid, "code": "ok", "message": "ok", "data": data})
-        except KeyError:
-            self._reply(
-                {"request_id": rid, "code": "unsupported", "message": "unknown action"}
-            )
+        except KeyError as ex:
+            code = str(ex.args[0]) if ex.args else "unsupported"
+            if code not in ("invalid_params", "unsupported", "busy", "conflict", "storage_error"):
+                code = "unsupported"
+            self._reply({"request_id": rid, "code": code, "message": code, "data": {}})
 
 
 def serve(port: int = PORT):

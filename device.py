@@ -394,6 +394,81 @@ class Link:
         """
         self._wake.set()
 
+    # ---------- WiFi 配网（同步，UI 用 asyncio.to_thread 调）----------
+    def wifi_scan(self, wait: float = 8.0) -> list[dict]:
+        """发起一次扫描并等结果。返回 [{ssid, rssi}]，按信号从强到弱。"""
+        if self.a1 is None:
+            raise DeviceError("尚未配置 A1 地址")
+        self.a1.command("wifi.scan")
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            data = self.a1.command("wifi.scan.get")
+            if not data.get("scanning"):
+                nets = list(data.get("networks") or [])
+                nets.sort(key=lambda n: -(n.get("rssi") or -120))
+                return nets
+            time.sleep(0.5)
+        return []
+
+    def wifi_state(self) -> dict:
+        """当前网络：脱敏配置里的 ssid，加上状态里的 ssid / ip / 连接与热点标志。"""
+        if self.a1 is None:
+            raise DeviceError("尚未配置 A1 地址")
+        cfg = {}
+        try:
+            cfg = self.a1.config()
+        except DeviceError:
+            pass
+        st = self.a1.status()
+        ssid = st.get("ssid") or cfg.get("ssid") or ""
+        return {
+            "ssid": ssid,
+            "ip": st.get("ip") or "",
+            "wifi_connected": bool(st.get("wifi_connected")),
+            "ap_active": bool(st.get("ap_active")),
+            "password_set": bool(cfg.get("wifi_password_set")),
+            "host": self.a1.host,
+        }
+
+    def wifi_connect(self, ssid: str, password: str = "") -> dict:
+        """config.set 写 WiFi，然后等设备真正连上。
+
+        固件语义：ssid 必填；password 为空表示开放网络，非空必须 8–63 位；
+        换 SSID 会先清空旧密码。写入后设备先去试连，这期间其它写命令返回 busy。
+        """
+        if self.a1 is None:
+            raise DeviceError("尚未配置 A1 地址")
+        ssid = (ssid or "").strip()
+        if not ssid:
+            raise DeviceError("请选择或填写 WiFi 名称")
+        pw = password or ""
+        if pw and not (8 <= len(pw) <= 63):
+            raise DeviceError("WiFi 密码需为 8–63 位")
+        self.a1.command(
+            "config.set", {"section": "wifi", "values": {"ssid": ssid, "password": pw}}
+        )
+        deadline = time.time() + 25
+        last = {}
+        while time.time() < deadline:
+            time.sleep(1.2)
+            try:
+                last = self.a1.status()
+            except DeviceError:
+                continue
+            if last.get("ssid") == ssid and last.get("wifi_connected"):
+                return {
+                    "ok": True,
+                    "ssid": ssid,
+                    "ip": last.get("ip") or "",
+                    "ap_active": bool(last.get("ap_active")),
+                }
+        return {
+            "ok": False,
+            "ssid": ssid,
+            "ip": "",
+            "ap_active": bool(last.get("ap_active")),
+        }
+
     # ---------- 入队 ----------
     def send_a1(self, action: str, params: dict | None = None, pending: tuple | None = None):
         self._enqueue("a1", action, params, pending)

@@ -68,22 +68,40 @@ class OnboardingView(ft.Container):
         self.body = ft.Container(expand=True, content=None)
         self.footer = ft.Column(spacing=10, controls=[])
 
-        self.content = ft.Column(
-            spacing=16,
+        # 配网覆盖层：A1 连上以后，可以在引导里直接把它接进家用 WiFi
+        self._wifi_card = None
+        self._overlay = ft.Container(
             expand=True,
-            controls=[brand, self.dots, self.body, self.footer],
+            bgcolor=BG,
+            visible=False,
+            padding=ft.Padding.only(left=4, right=4, top=8, bottom=8),
+        )
+
+        self.content = ft.Stack(
+            expand=True,
+            controls=[
+                ft.Column(
+                    spacing=16,
+                    expand=True,
+                    controls=[brand, self.dots, self.body, self.footer],
+                ),
+                self._overlay,
+            ],
         )
         self._render()
 
     # ---------- 渲染 ----------
     def _render(self):
-        self.body.content = ft.Column(
-            spacing=16,
-            expand=True,
-            controls=self._step_controls(),
-        )
-        self.footer.controls = self._footer_controls()
-        self.dots.controls = self._dot_controls()
+        try:
+            self.body.content = ft.Column(
+                spacing=16,
+                expand=True,
+                controls=self._step_controls(),
+            )
+            self.footer.controls = self._footer_controls()
+            self.dots.controls = self._dot_controls()
+        except Exception as ex:  # noqa: BLE001
+            self._log(f"render step={self.step}: {type(ex).__name__}: {ex}")
 
     def _step_controls(self) -> list[ft.Control]:
         s = self.step
@@ -183,6 +201,18 @@ class OnboardingView(ft.Container):
             else:
                 status, dot_color = t("ob_connected"), GREEN
 
+            tail: list[ft.Control] = []
+            if which == "a1" and phase == "connected":
+                tail = [
+                    ft.Row(
+                        [
+                            ft.TextButton(
+                                t("wifi_configure"), on_click=self._open_wifi
+                            )
+                        ]
+                    )
+                ]
+
             return [
                 ft.Container(height=6),
                 ft.Text(title, size=22, weight=ft.FontWeight.W_700, color=TEXT_MAIN),
@@ -237,6 +267,7 @@ class OnboardingView(ft.Container):
                     ),
                 ),
                 ft.Text(t("ob_demo_note"), size=11, color=MUTED),
+                *tail,
                 ft.Container(expand=True),
             ]
 
@@ -430,6 +461,47 @@ class OnboardingView(ft.Container):
         self._render()
         self.page_ref.update()
 
+    # ---------- 配网（A1 连上后才知道 MAC，正是配网时机）----------
+    def _open_wifi(self, e=None):
+        if self._wifi_card is None:
+            from views.wifi import WifiCard
+
+            self._wifi_card = WifiCard(
+                self.page_ref, self.state, on_done=self._on_wifi_done, compact=True
+            )
+        self._overlay.content = ft.Column(
+            spacing=10,
+            expand=True,
+            scroll=ft.ScrollMode.AUTO,
+            controls=[
+                ft.Row(
+                    spacing=4,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.IconButton(ft.Icons.CLOSE, on_click=self._close_wifi),
+                        ft.Text(
+                            t("wifi_configure"),
+                            size=16,
+                            weight=ft.FontWeight.W_600,
+                            color=TEXT_MAIN,
+                        ),
+                    ],
+                ),
+                self._wifi_card,
+            ],
+        )
+        self._overlay.visible = True
+        self.page_ref.update()
+
+    def _close_wifi(self, e=None):
+        self._overlay.visible = False
+        self.page_ref.update()
+
+    def _on_wifi_done(self, ssid: str, ip: str):
+        # 引导阶段不切地址：手机还挂在 A1 热点上，新 IP 在路由器网段，切了会连不上
+        self.state["a1_provisioned"] = True
+        self.state["a1_ssid"] = ssid
+
     async def _scan(self, which: str):
         self.phase[which] = "scanning"
         self.state[f"onb_{which}"] = "scanning"
@@ -450,7 +522,13 @@ class OnboardingView(ft.Container):
         probe = self.state.get("probe")
         err = t("ob_failed")
         if callable(probe):
-            err = await asyncio.to_thread(probe, which)
+            try:
+                # 这里刻意同步调用：探测最长几秒，to_thread 在部分环境下不返回，
+                # 宁可让界面短暂停顿，也要保证状态机一定能收尾。
+                err = probe(which)
+            except Exception as ex:  # noqa: BLE001
+                err = t("ob_failed")
+                self._log(f"probe {which}: {type(ex).__name__}: {ex}")
         if err:
             self.phase[which] = "failed"
             self.state[f"onb_{which}"] = "failed"
@@ -463,6 +541,18 @@ class OnboardingView(ft.Container):
         self.state[f"onb_{which}_err"] = ""
         self._render()
         self.page_ref.update()
+
+    @staticmethod
+    def _log(msg: str):
+        """只写到项目里的临时文件，方便排查引导流程的异常。"""
+        try:
+            from pathlib import Path
+
+            p = Path(__file__).resolve().parent.parent / "_onb.log"
+            with p.open("a", encoding="utf-8") as f:
+                f.write(msg + "\n")
+        except Exception:
+            pass
 
     def _finish(self):
         self.on_finish(

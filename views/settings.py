@@ -168,6 +168,13 @@ class SettingsView(ft.Column):
         self._refresh_dev_text()
         page.run_task(self._watch_dev)
 
+        # ---- 网络（扫描 + 配网，直调固件 config.set，不嵌网页）----
+        self.wifi_card = None
+        if not self.state.get("demo_mode"):
+            from views.wifi import WifiCard
+
+            self.wifi_card = WifiCard(page, state, on_done=self._on_wifi_done)
+
         # ---- 演示模式（整卡可点，右侧是自绘开关，避免 Switch 命中不稳）----
         demo_on = bool(state.get("demo_mode", False))
         demo_track = ft.Container(
@@ -210,6 +217,7 @@ class SettingsView(ft.Column):
             settings_card,
             style_card,
             lang_card,
+            *([self.wifi_card] if getattr(self, "wifi_card", None) is not None else []),
             device_card,
             demo_card,
         ]
@@ -223,6 +231,21 @@ class SettingsView(ft.Column):
         if isinstance(val, str):
             return val.strip().lower() == "true"
         return bool(val)
+
+    def _on_wifi_done(self, ssid: str, ip: str):
+        """配网成功：把新 IP 填进地址框，但不自动保存。
+
+        此刻手机多半还挂在 A1 的热点上，新 IP 属于路由器网段，直接切过去会连不上，
+        所以只填值 + 提示用户把手机连回家里的 WiFi 再点保存。
+        """
+        if ip:
+            self.a1_field.value = ip
+        self.save_note.value = t("wifi_ip_switch")
+        self.save_note.color = TEXT_SUB
+        try:
+            self.page_ref.update()
+        except Exception:
+            pass
 
     def _on_switch(self, key: str, e):
         self.state[key] = self._switch_value(e)

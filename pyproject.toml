@@ -23,6 +23,7 @@ exclude = [
     "__pycache__",
     "*.log",
     "config.json",
+    "assets/_raw_icon.png",
 ]
 
 [tool.flet.android]

@@ -13,6 +13,9 @@ dist/
 # 验证截图
 _shots/
 
+# 图标的未裁切原图（2MB，只是一次性中间产物）
+assets/_raw_icon.png
+
 # 编辑器
 .vscode/
 .idea/

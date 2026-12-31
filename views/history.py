@@ -162,7 +162,7 @@ class HistoryView(ft.Column):
         self.note_text.value = t("hist_note") if has_data else t("hist_note_off")
         if has_data:
             self.bars_holder.content = self._bars(values)
-            self.peak_text.value = f"峰值 {max(values):.0f} μg/m³"
+            self.peak_text.value = t("hist_peak", n=f"{max(values):.0f}")
         else:
             self.peak_text.value = "μg/m³"
 

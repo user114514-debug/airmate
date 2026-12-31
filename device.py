@@ -66,13 +66,13 @@ _ACCEPT = (
 )
 
 _CODE_TEXT = {
-    "invalid_params": "固件不接受这些参数",
-    "unsupported": "固件不支持这个动作",
-    "busy": "设备正忙，稍后再试",
-    "conflict": "状态已经变了，已重新读取",
-    "storage_error": "设备写配置失败",
-    "unauthorized": "设备网页密码不对",
-    "not_found": "设备上没有这个接口",
+    "invalid_params": "固件不接受该参数组合",
+    "unsupported": "固件不支持该操作",
+    "busy": "设备正忙，请稍后重试",
+    "conflict": "设备状态已变更，已重新读取",
+    "storage_error": "设备配置写入失败",
+    "unauthorized": "设备认证密码错误",
+    "not_found": "设备上不存在该接口",
 }
 
 
@@ -115,19 +115,19 @@ class DeviceClient:
         ctype = (resp.headers.get("content-type") or "").lower()
         raw = resp.content
         if ctype.startswith("text/html"):
-            raise DeviceError("这个地址不是设备，像是路由器或普通网页", "format")
+            raise DeviceError("该地址并非设备接口，可能是路由器或其他网页", "format")
         if "msgpack" in ctype:
             if msgpack is None:
-                raise DeviceError("这台固件用 MessagePack，缺 msgpack 库", "format")
+                raise DeviceError("该固件使用 MessagePack 编码，当前缺少 msgpack 库", "format")
             try:
                 return msgpack.unpackb(raw, raw=False, strict_map_key=False)
             except Exception:
-                raise DeviceError("设备返回的数据看不懂", "format")
+                raise DeviceError("无法解析设备返回的数据", "format")
         if ctype.startswith("application/json") or ctype.startswith("text/"):
             try:
                 return json.loads(raw.decode("utf-8"))
             except Exception:
-                raise DeviceError("设备返回的数据看不懂", "format")
+                raise DeviceError("无法解析设备返回的数据", "format")
         # 没给 Content-Type：先当 JSON，再当 MessagePack
         try:
             return json.loads(raw.decode("utf-8"))
@@ -138,12 +138,12 @@ class DeviceClient:
                 return msgpack.unpackb(raw, raw=False, strict_map_key=False)
             except Exception:
                 pass
-        raise DeviceError("设备返回的数据看不懂", "format")
+        raise DeviceError("无法解析设备返回的数据", "format")
 
     def _encode(self, payload: dict):
         if self.wire == MP:
             if msgpack is None:
-                raise DeviceError("这台固件用 MessagePack，缺 msgpack 库", "format")
+                raise DeviceError("该固件使用 MessagePack 编码，当前缺少 msgpack 库", "format")
             return msgpack.packb(payload, use_bin_type=True), "application/msgpack"
         return json.dumps(payload).encode("utf-8"), "application/json"
 
@@ -163,13 +163,13 @@ class DeviceClient:
                 timeout=self.timeout,
             )
         except httpx.TimeoutException:
-            raise DeviceError("设备没响应，检查是不是同一个局域网")
+            raise DeviceError("设备无响应，请确认与本机处于同一局域网")
         except httpx.HTTPError:
-            raise DeviceError("连不上设备，检查 IP 和电源")
+            raise DeviceError("无法连接设备，请检查 IP 地址与电源状态")
         if resp.status_code == 401:
-            raise DeviceError("设备网页密码不对", "auth")
+            raise DeviceError("设备认证密码错误", "auth")
         if resp.status_code == 403:
-            raise DeviceError("设备拒绝了这次请求", "refused")
+            raise DeviceError("设备已拒绝该请求", "refused")
         return resp
 
     @staticmethod
@@ -178,7 +178,7 @@ class DeviceClient:
         if isinstance(payload, dict) and ("code" in payload or "data" in payload):
             code = payload.get("code")
             if code not in (None, "ok", "accepted"):
-                raise DeviceError(_CODE_TEXT.get(code, "设备没有接受这条命令"), code)
+                raise DeviceError(_CODE_TEXT.get(code, "设备未接受该指令"), code)
             data = payload.get("data")
             return payload if data is None else data
         return payload
@@ -189,9 +189,9 @@ class DeviceClient:
         with self._lock:
             resp = self._send("GET", "/api/v1/status")
             if resp.status_code == 404:
-                raise DeviceError("这个地址上没有固件接口", "format")
+                raise DeviceError("该地址上未找到固件接口", "format")
             if resp.status_code >= 400:
-                raise DeviceError("设备返回了错误，稍后再试", "format")
+                raise DeviceError("设备返回错误，请稍后重试", "format")
             ctype = (resp.headers.get("content-type") or "").lower()
             self.wire = MP if "msgpack" in ctype else JSON
             data = self._unwrap(self._decode(resp))
@@ -202,23 +202,23 @@ class DeviceClient:
     def status(self) -> dict:
         resp = self._send("GET", "/api/v1/status")
         if resp.status_code >= 400:
-            raise DeviceError("设备返回了错误，稍后再试", "format")
+            raise DeviceError("设备返回错误，请稍后重试", "format")
         data = self._unwrap(self._decode(resp))
         if not isinstance(data, dict):
-            raise DeviceError("设备返回的数据看不懂", "format")
+            raise DeviceError("无法解析设备返回的数据", "format")
         return data
 
     def capabilities(self) -> dict:
         resp = self._send("GET", "/api/v1/capabilities")
         if resp.status_code >= 400:
-            raise DeviceError("设备返回了错误，稍后再试", "format")
+            raise DeviceError("设备返回错误，请稍后重试", "format")
         data = self._unwrap(self._decode(resp))
         return data if isinstance(data, dict) else {}
 
     def config(self) -> dict:
         resp = self._send("GET", "/api/v1/config")
         if resp.status_code >= 400:
-            raise DeviceError("设备返回了错误，稍后再试", "format")
+            raise DeviceError("设备返回错误，请稍后重试", "format")
         data = self._unwrap(self._decode(resp))
         return data if isinstance(data, dict) else {}
 
@@ -231,11 +231,11 @@ class DeviceClient:
         }
         resp = self._send("POST", "/api/v1/command", body)
         if resp.status_code >= 400:
-            raise DeviceError("设备返回了错误，稍后再试", "format")
+            raise DeviceError("设备返回错误，请稍后重试", "format")
         payload = self._decode(resp)
         code = payload.get("code") if isinstance(payload, dict) else None
         if code not in (None, "ok", "accepted"):
-            raise DeviceError(_CODE_TEXT.get(code, "设备没有接受这条命令"), str(code))
+            raise DeviceError(_CODE_TEXT.get(code, "设备未接受该指令"), str(code))
         data = payload.get("data") if isinstance(payload, dict) else None
         return data if isinstance(data, dict) else {}
 
@@ -277,7 +277,7 @@ class DeviceClient:
                 "b": max(0, min(255, int(b))),
             }
         if not params:
-            raise DeviceError("没有要下发的灯光参数", "invalid_params")
+            raise DeviceError("未提供需要下发的灯光参数", "invalid_params")
         return self.command("light.set", params)
 
     def set_light_always(self, on: bool):

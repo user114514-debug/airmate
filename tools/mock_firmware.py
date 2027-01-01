@@ -100,6 +100,40 @@ def _sync_fan():
     ST["applied_speed"] = ST["percentage"]
 
 
+# 联动的桩数据：字段名照官方社区固件的 binding / linkage 两个域。
+# 只用于本地验证界面渲染，不代表任何真实设备读数。
+BIND = {"peers": [], "members": [], "group": "", "max_peers": 4, "revision": 1}
+LINK = {
+    "revision": 1,
+    "enabled": False,
+    "min_speed": 20,
+    "max_speed": 100,
+    "fallback_speed": 0,
+    "metrics": 1,
+    "mode": 1,
+    "fixed_speed": 50,
+    "low_pm": 35.0,
+    "high_pm": 120.0,
+    "low_hcho": 0.05,
+    "high_hcho": 0.2,
+    "low_co2": 800,
+    "high_co2": 1500,
+    "hysteresis_enabled": False,
+    "target_pm": 25.0,
+    "on_pm": 40.0,
+    "target_hcho": 0.03,
+    "on_hcho": 0.08,
+    "target_co2": 900,
+    "on_co2": 1200,
+    "kp": 1.5,
+    "ki": 0.2,
+    "kd": 0.1,
+    "statistic": 0,
+    "debounce_seconds": 30,
+    "min_switch_seconds": 60,
+}
+
+
 def do_command(action: str, params: dict) -> dict:
     with LOCK:
         if action == "status.get":
@@ -113,6 +147,8 @@ def do_command(action: str, params: dict) -> dict:
                     "light_effect.select", "light_effect.next", "light_effect.get",
                     "filter.get", "filter.reset", "night.get", "night.set",
                     "wifi.scan", "wifi.scan.get", "config.set", "config.get",
+                    "binding.get", "binding.set", "binding.status.get",
+                    "binding.probe", "linkage.get", "linkage.set",
                 ],
             }
         if action == "fan.set":
@@ -183,12 +219,72 @@ def do_command(action: str, params: dict) -> dict:
             return dict(ST["filter"])
         if action == "sensors.average.get":
             return {"pm25": ST["sensors"]["pm25"], "sample_count": 30}
+        if action == "binding.get":
+            return dict(BIND)
+        if action == "binding.set":
+            if int(params.get("revision", BIND["revision"])) != BIND["revision"]:
+                raise KeyError("conflict")
+            peers = params.get("peers")
+            if not isinstance(peers, list) or len(peers) > BIND["max_peers"]:
+                raise KeyError("invalid_params")
+            for p in peers:
+                mac = "".join(ch for ch in str(p.get("mac") or "").lower() if ch.isalnum())
+                if len(mac) != 12:
+                    raise KeyError("invalid_params")
+            for k, v in params.items():
+                if k in BIND and k != "revision":
+                    BIND[k] = v
+            BIND["revision"] += 1
+            return dict(BIND)
+        if action == "binding.status.get":
+            peers = [
+                {
+                    "mac": p.get("mac"),
+                    "ip": p.get("ip") or "192.168.1.50",
+                    "transport": "lan",
+                    "pending": False,
+                    "fresh": True,
+                }
+                for p in BIND["peers"]
+            ]
+            return {
+                "peers": peers,
+                "members": list(BIND["members"]),
+                "linkage_status": "active" if (LINK["enabled"] and peers) else "disabled",
+                "automatic_on": bool(LINK["enabled"]),
+                "automatic_speed": ST["speed"] if LINK["enabled"] else 0,
+                "clock_valid": True,
+                "average": {
+                    "valid": True,
+                    "pm25": ST["sensors"]["pm25"],
+                    "fields": {"pm25": True, "formaldehyde": False, "co2": True},
+                    "co2_valid": True,
+                    "co2": 620,
+                },
+            }
+        if action == "binding.probe":
+            return {}
+        if action == "linkage.get":
+            return dict(LINK)
+        if action == "linkage.set":
+            if int(params.get("revision", LINK["revision"])) != LINK["revision"]:
+                raise KeyError("conflict")
+            for k, v in params.items():
+                if k in LINK and k != "revision":
+                    LINK[k] = v
+            LINK["revision"] += 1
+            return dict(LINK)
         if action == "config.get":
+            mq = ST.get("mqtt") or {}
             return {
                 "ssid": ST.get("ssid") or "",
                 "wifi_password_set": bool(WIFI["password_set"]),
                 "name": ST.get("name") or "",
                 "language": "zh",
+                "mqtt_host": mq.get("host") or "",
+                "mqtt_port": mq.get("port") or 1883,
+                "mqtt_user": mq.get("user") or "",
+                "mqtt_password_set": bool(mq.get("password")),
             }
         if action == "wifi.scan":
             SCAN["ticks"] = 2
@@ -201,6 +297,20 @@ def do_command(action: str, params: dict) -> dict:
         if action == "config.set":
             section = params.get("section")
             values = params.get("values") or {}
+            if section == "mqtt":
+                # 固件要求 host / port / user 三个键；password 缺省表示保留原密码
+                if not (values.get("host") or "").strip():
+                    raise KeyError("invalid_params")
+                if not 1 <= int(values.get("port") or 0) <= 65535:
+                    raise KeyError("invalid_params")
+                mq = ST.get("mqtt") or {}
+                mq.update({"host": values.get("host"), "port": int(values.get("port"))})
+                if "user" in values:
+                    mq["user"] = values.get("user") or ""
+                if "password" in values:
+                    mq["password"] = values.get("password") or ""
+                ST["mqtt"] = mq
+                return {}
             if section != "wifi":
                 raise KeyError("unsupported")
             ssid = (values.get("ssid") or "").strip()
@@ -249,6 +359,7 @@ class H(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/config":
             with LOCK:
+                mq = ST.get("mqtt") or {}
                 self._reply(
                     {
                         "product": "a1",
@@ -256,6 +367,10 @@ class H(BaseHTTPRequestHandler):
                         "wifi_password_set": bool(WIFI["password_set"]),
                         "name": ST.get("name") or "",
                         "language": "zh",
+                        "mqtt_host": mq.get("host") or "",
+                        "mqtt_port": mq.get("port") or 1883,
+                        "mqtt_user": mq.get("user") or "",
+                        "mqtt_password_set": bool(mq.get("password")),
                     }
                 )
             return

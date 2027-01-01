@@ -222,6 +222,41 @@ class DeviceClient:
         data = self._unwrap(self._decode(resp))
         return data if isinstance(data, dict) else {}
 
+    def set_mqtt(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str | None = None,
+        enabled: bool | None = None,
+    ):
+        """写 MQTT 段。固件要求 host / port / user 三个键。
+
+        password 传 None 表示不带该键，设备保留原密码；传空串则是显式清除。
+        host 与 user 必填（空用户名表示 local 作用域，允许空串），
+        port 必须在 1–65535；enabled 只在设备确实支持该键时才传。
+        联动的授权会话走这条连接，但读数仍优先走局域网 UDP。
+        """
+        host = (host or "").strip()
+        if not host:
+            raise DeviceError("MQTT 服务地址不能为空", "invalid_params")
+        try:
+            port = int(port)
+        except Exception:
+            raise DeviceError("MQTT 端口需为 1–65535", "invalid_params")
+        if not 1 <= port <= 65535:
+            raise DeviceError("MQTT 端口需为 1–65535", "invalid_params")
+        values = {
+            "host": host,
+            "port": port,
+            "user": (user or "").strip(),
+        }
+        if password is not None:
+            values["password"] = password
+        if enabled is not None:
+            values["enabled"] = bool(enabled)
+        return self.command("config.set", {"section": "mqtt", "values": values})
+
     # ---------- 写 ----------
     def command(self, action: str, params: dict | None = None, request_id: str | None = None):
         body = {
@@ -317,6 +352,30 @@ class DeviceClient:
     def sensors_average(self) -> dict:
         return self.command("sensors.average.get")
 
+    # ---------- 联动（数据源绑定 + 自动调速规则）----------
+    def binding(self) -> dict:
+        """读 A1 的数据源配置：peers / members / group / revision。"""
+        return self.command("binding.get")
+
+    def binding_set(self, config: dict):
+        """整包回写，必须带上读到的 revision，冲突时设备返回 conflict。"""
+        return self.command("binding.set", config)
+
+    def binding_status(self) -> dict:
+        """读联动实时状态：peers 的 transport/fresh、average、linkage_status。"""
+        return self.command("binding.status.get")
+
+    def binding_probe(self, mac: str) -> dict:
+        """让 A1 立刻重新探测某台数据源。"""
+        return self.command("binding.probe", {"mac": str(mac)})
+
+    def linkage(self) -> dict:
+        """读自动调速规则：enabled / metrics / mode / 阈值 / PID / 统计策略。"""
+        return self.command("linkage.get")
+
+    def linkage_set(self, config: dict):
+        return self.command("linkage.set", config)
+
     def reboot(self):
         return self.command("system.reboot")
 
@@ -341,6 +400,7 @@ class Link:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._wake = threading.Event()
+        self._link_lock = threading.Lock()
 
     # ---------- 配置 ----------
     @staticmethod
@@ -469,6 +529,70 @@ class Link:
             "ap_active": bool(last.get("ap_active")),
         }
 
+    # ---------- 联动读写（同步，UI 用 asyncio.to_thread 调）----------
+    def _a1_or_fail(self) -> DeviceClient:
+        if self.a1 is None:
+            raise DeviceError("尚未配置 A1 地址", "offline")
+        return self.a1
+
+    def mqtt_read(self, dev: str) -> dict:
+        """读某台设备的 MQTT 段（脱敏，只有密码是否已设的标记）。"""
+        client = self.a1 if dev == "a1" else self.m1
+        if client is None:
+            raise DeviceError("设备未连接", "offline")
+        cfg = client.config()
+        return {
+            "host": cfg.get("mqtt_host") or "",
+            "port": cfg.get("mqtt_port") or 1883,
+            "user": cfg.get("mqtt_user") or "",
+            "password_set": bool(cfg.get("mqtt_password_set")),
+            "enabled": cfg.get("mqtt_enabled"),
+        }
+
+    def mqtt_write(
+        self,
+        dev: str,
+        host: str,
+        port: int,
+        user: str,
+        password: str | None = None,
+        enabled: bool | None = None,
+    ):
+        client = self.a1 if dev == "a1" else self.m1
+        if client is None:
+            raise DeviceError("设备未连接", "offline")
+        return client.set_mqtt(host, port, user, password, enabled)
+
+    def binding_read(self) -> dict:
+        return self._a1_or_fail().binding()
+
+    def binding_write(self, config: dict) -> dict:
+        """写数据源配置。成功后顺手刷新一次缓存，界面立刻跟到新值。"""
+        data = self._a1_or_fail().binding_set(config)
+        with self._link_lock:
+            self._dev("a1")["binding"] = data or {}
+        self._wake.set()
+        return data
+
+    def binding_status_read(self) -> dict:
+        data = self._a1_or_fail().binding_status()
+        with self._link_lock:
+            self._dev("a1")["bind_status"] = data or {}
+        return data
+
+    def binding_probe(self, mac: str) -> dict:
+        return self._a1_or_fail().binding_probe(mac)
+
+    def linkage_read(self) -> dict:
+        return self._a1_or_fail().linkage()
+
+    def linkage_write(self, config: dict) -> dict:
+        data = self._a1_or_fail().linkage_set(config)
+        with self._link_lock:
+            self._dev("a1")["linkage"] = data or {}
+        self._wake.set()
+        return data
+
     # ---------- 入队 ----------
     def send_a1(self, action: str, params: dict | None = None, pending: tuple | None = None):
         self._enqueue("a1", action, params, pending)
@@ -549,14 +673,26 @@ class Link:
         d["err_ts"] = 0.0
         d["ts"] = time.time()
         d["st"] = st
-        # 灯效 / 夜间这类配置结构不在 status 里，隔几轮拉一次（用于读-改-写）
+        # 灯效 / 夜间 / 联动这类配置结构不在 status 里，隔几轮拉一次（用于读-改-写）
         self._n = getattr(self, "_n", 0) + 1
         if self._n % 3 == 0:
-            for key, action in (("effect", "light_effect.get"), ("night", "night.get")):
+            for key, action in (
+                ("effect", "light_effect.get"),
+                ("night", "night.get"),
+                ("binding", "binding.get"),
+                ("linkage", "linkage.get"),
+            ):
                 try:
                     d[key] = self.a1.command(action)
                 except DeviceError:
                     pass
+        if self._n % 2 == 0:
+            # 联动实时状态（各数据源是走局域网还是掉到 MQTT、读数是否新鲜）变化更快，
+            # 单独按两轮一次的节奏拉，别跟配置混在同一批
+            try:
+                d["bind_status"] = self.a1.command("binding.status.get")
+            except DeviceError:
+                pass
         if not self.state.get("demo_mode"):
             self._project_a1(st)
             self._project_extra(d)

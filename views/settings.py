@@ -8,6 +8,7 @@ import flet as ft
 
 from i18n import lang, set_lang, t
 from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB
+from views.linkage import LinkagePanel
 
 GREEN = "#1F8A5B"
 RED = "#B3261E"
@@ -20,35 +21,34 @@ class SettingsView(ft.Column):
         self.state = state
         self.gen = state.get("ui_gen", 0)
 
-        # ---- 联动 ----
+        # ---- 联动与配对（真实入口：点进去读写设备的 binding / linkage）----
+        a1d = (state.get("dev") or {}).get("a1") or {}
+        bs = a1d.get("bind_status") or {}
+        lk_state = bs.get("linkage_status") or ""
+        entry_key = {
+            "active": "lk_entry_active",
+            "disabled": "lk_entry_disabled",
+            "sensor_failed": "lk_entry_failed",
+        }.get(lk_state, "lk_entry_hint")
         settings_card = ft.Container(
             bgcolor=CARD_BG,
             border_radius=CARD_RADIUS,
-            padding=ft.Padding.symmetric(horizontal=18, vertical=6),
+            padding=ft.Padding.symmetric(horizontal=18, vertical=14),
             shadow=[SHADOW_SOFT],
-            content=ft.Column(
-                spacing=2,
+            on_click=self._open_linkage,
+            content=ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ft.Column(
+                        spacing=2,
+                        expand=True,
                         controls=[
-                            ft.Column(
-                                spacing=2,
-                                controls=[
-                                    ft.Text(t("link_m1"), size=14, color=TEXT_MAIN),
-                                    ft.Text(
-                                        t("link_m1_desc"), size=11, color=TEXT_SUB
-                                    ),
-                                ],
-                            ),
-                            ft.Switch(
-                                value=state.get("link_m1", True),
-                                active_color=GREEN,
-                                on_change=lambda e: self._on_switch("link_m1", e),
-                            ),
+                            ft.Text(t("lk_title"), size=14, color=TEXT_MAIN),
+                            ft.Text(t(entry_key), size=11, color=TEXT_SUB),
                         ],
-                    )
+                    ),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT, size=20, color=TEXT_SUB),
                 ],
             ),
         )
@@ -247,8 +247,16 @@ class SettingsView(ft.Column):
         except Exception:
             pass
 
-    def _on_switch(self, key: str, e):
-        self.state[key] = self._switch_value(e)
+    def _open_linkage(self, e=None):
+        """联动是盖整页的子页：塞进设置页会把整页撑散，也不利于读-改-写。"""
+        opener = self.state.get("open_sheet")
+        if not callable(opener):
+            return
+        panel = LinkagePanel(
+            self.page_ref, self.state, on_close=self.state.get("close_sheet")
+        )
+        opener(panel)
+        panel.play_intro()
 
     # ---------- 设备地址 ----------
     def _refresh_dev_text(self):

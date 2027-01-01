@@ -200,6 +200,12 @@ STR = {
         "ob_required": "必选",
         "ob_a1_name": "A1 净化器",
         "ob_m1_name": "M1 检测仪",
+        "ob_ap_a1": "A1-AP-XXXXXX",
+        "ob_ap_m1": "EasyLink_XXXXXX",
+        "wifi_open_settings": "打开系统 Wi-Fi 设置",
+        "wifi_open_hint": "先连上 {name} 热点，再回来点「连接」",
+        "wifi_desktop_hint": "配网需在手机上完成：先连 {name} 热点，再回来点「连接」",
+        "wifi_open_failed": "未能打开系统设置，请手动前往：设置 → WLAN",
     },
     "en": {
         # ---- common ----
@@ -381,6 +387,12 @@ STR = {
         "ob_required": "Required",
         "ob_a1_name": "A1 purifier",
         "ob_m1_name": "M1 monitor",
+        "ob_ap_a1": "A1-AP-XXXXXX",
+        "ob_ap_m1": "EasyLink_XXXXXX",
+        "wifi_open_settings": "Open Wi-Fi settings",
+        "wifi_open_hint": "Join the {name} hotspot first, then come back and tap Connect.",
+        "wifi_desktop_hint": "Provisioning runs on your phone: join the {name} hotspot, then come back and tap Connect.",
+        "wifi_open_failed": "Couldn't open system settings. Go to Settings → Wi-Fi manually.",
     },
 }
 

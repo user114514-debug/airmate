@@ -14,6 +14,7 @@ import flet as ft
 
 from i18n import t
 from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB
+from views.home import tween_number
 
 GREEN = "#1F8A5B"
 RED = "#B3261E"
@@ -69,6 +70,8 @@ class M1View(ft.Column):
 
         # 每张卡的值都是一个 Text，实时改写
         self.tiles: dict[str, tuple[ft.Text, str]] = {}
+        # 上一帧读数：插值起点只能存在界面侧，读 STATE 会拿到已写好的终值
+        self._vals_last: dict[str, float] = {}
         self.grid = ft.Row(
             wrap=True,
             spacing=12,
@@ -171,12 +174,54 @@ class M1View(ft.Column):
             val = data.get(data_key)
             if val is None or not fresh:
                 ctrl[0].value = "—"
+                self._vals_last.pop(data_key, None)
             else:
                 try:
-                    ctrl[0].value = fmt.format(float(val))
+                    num = float(val)
+                    ctrl[0].value = fmt.format(num)
+                    self._vals_last[data_key] = num
                 except Exception:
                     ctrl[0].value = "—"
+                    self._vals_last.pop(data_key, None)
         self.status_text.value = t("connected") if fresh else t("m1_sensor_wait")
+
+    async def _animate_values(self):
+        """读数变化用插值滚动，别一帧硬跳。
+
+        六项一起跑，时长 0.55s，短于 1.2s 的刷新周期，不会叠在一起打。
+        """
+        data = self.state.get("m1") or {}
+        if not data.get("sensor_valid"):
+            self._vals_last.clear()
+            return
+        tasks = []
+        for i18n_key, data_key, _unit, _color, fmt in ROWS:
+            ctrl = self.tiles.get(i18n_key)
+            val = data.get(data_key)
+            if not ctrl or val is None:
+                continue
+            try:
+                target = float(val)
+            except Exception:
+                continue
+            start = self._vals_last.get(data_key)
+            self._vals_last[data_key] = target
+            if start is None or abs(target - start) < 1e-9:
+                ctrl[0].value = fmt.format(target)
+                continue
+            tasks.append(
+                tween_number(
+                    self.page_ref,
+                    ctrl[0],
+                    start,
+                    target,
+                    fmt.format,
+                    duration=0.55,
+                )
+            )
+        if tasks:
+            await asyncio.gather(*tasks)
+        self.status_text.value = t("connected")
 
     def _set_updated(self):
         ts = float((self.state.get("m1") or {}).get("ts") or 0)
@@ -201,7 +246,7 @@ class M1View(ft.Column):
                     pass
             elif ready and n % 3 == 0:
                 # 每 1.2 秒刷新真实读数与"X 秒前"
-                self._sync_values()
+                await self._animate_values()
                 self._set_updated()
                 try:
                     self.page_ref.update()

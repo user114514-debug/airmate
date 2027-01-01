@@ -433,6 +433,9 @@ class HomeView(ft.Column):
         self._speed_ts = 0.0
         self._bright_ts = 0.0
         self._pm_last = float(state.get("pm25") or 0.0)
+        # AQI 的插值起点只能取自界面侧：STATE 里的 aqi 是后台线程写好的终值，
+        # 拿它当起点会让插值退化成原地不动（数字硬跳）
+        self._aqi_last = int(state.get("aqi") or 0)
         self._filter_last = int(state.get("filter_percent") or 0)
         self._painted_speed = -1
 
@@ -864,6 +867,7 @@ class HomeView(ft.Column):
             count_up(self.page_ref, hours, apply_hours, duration=0.7),
         )
         self.aqi_num.value = str(aqi)
+        self._aqi_last = aqi
         self._sync_holder()
         self.page_ref.update()
         self.page_ref.run_task(self._poll)
@@ -1153,7 +1157,7 @@ class HomeView(ft.Column):
         if getattr(self, "_no_data", False):
             return
         old_pm = self._pm_last
-        old_aqi = int(self.state.get("aqi") or 0)
+        old_aqi = self._aqi_last
         new_aqi = pm25_to_aqi(pm)
         style = self.state.get("num_style", "tween")
         self._sync_holder()
@@ -1180,6 +1184,7 @@ class HomeView(ft.Column):
             )
 
         self._pm_last = pm
+        self._aqi_last = new_aqi
         self.state["pm25"] = pm
         self.state["aqi"] = new_aqi
 
@@ -1213,6 +1218,9 @@ class HomeView(ft.Column):
     def _apply_data(self):
         self._no_data = False
         self.aqi_num.value = str(self.state["aqi"])
+        # 从空态回到有数据：起点直接对齐当前值，别让掉线期间攒下的旧值滚一大段
+        self._aqi_last = int(self.state.get("aqi") or 0)
+        self._pm_last = float(self.state.get("pm25") or 0.0)
         self.pm_line.value = f"PM2.5  {self.state['pm25']:.0f} μg/m³"
         name, fg, bg = level_color(self.state["aqi"])
         self._level_name = name

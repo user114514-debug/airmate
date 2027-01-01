@@ -26,6 +26,10 @@ RED = "#B3261E"
 
 STEPS = 4  # 语言 / A1 / M1 / 完成
 
+# 两台设备开热点时的名字前缀（官方固件固定这样）
+AP_NAME_KEYS = {"a1": "ob_ap_a1", "m1": "ob_ap_m1"}
+WIFI_INTENT = "intent:#Intent;action=android.settings.WIFI_SETTINGS;end"
+
 
 class OnboardingView(ft.Container):
     def __init__(self, page: ft.Page, state: dict, on_finish):
@@ -267,6 +271,7 @@ class OnboardingView(ft.Container):
                     ),
                 ),
                 ft.Text(t("ob_demo_note"), size=11, color=MUTED),
+                self._ap_block(which),
                 *tail,
                 ft.Container(expand=True),
             ]
@@ -302,6 +307,57 @@ class OnboardingView(ft.Container):
             ),
             ft.Container(expand=True),
         ]
+
+    def _ap_block(self, which: str) -> ft.Control:
+        """连接步骤的 Wi-Fi 提示条。
+
+        Android 上给一个直达系统 Wi-Fi 页的按钮，省得用户自己翻设置去找热点；
+        桌面端没有无线网卡，只提示这件事得在手机上做。
+        """
+        ap = t(AP_NAME_KEYS.get(which, "ob_ap_a1"))
+        android = (
+            getattr(self.page_ref, "platform", None) == ft.PagePlatform.ANDROID
+        )
+        inner: list[ft.Control] = [
+            ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.WIFI, size=15, color=MUTED),
+                    ft.Text(
+                        t("wifi_open_hint", name=ap)
+                        if android
+                        else t("wifi_desktop_hint", name=ap),
+                        size=11,
+                        color=TEXT_SUB,
+                        expand=True,
+                    ),
+                ],
+            )
+        ]
+        if android:
+            inner.append(
+                ft.TextButton(
+                    t("wifi_open_settings"), on_click=self._open_wifi_settings
+                )
+            )
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+            border_radius=14,
+            bgcolor=FILL,
+            content=ft.Column(spacing=2, controls=inner),
+        )
+
+    def _open_wifi_settings(self, e=None):
+        """跳到系统 Wi-Fi 页面，让用户去连设备热点。
+
+        Android 的 url_launcher 能解析 intent: 形式，所以用 ACTION_WIFI_SETTINGS
+        直接落到 Wi-Fi 列表；桌面端不显示这个按钮，万一失效提示条里也写了手动路径。
+        """
+        try:
+            self.page_ref.launch_url(WIFI_INTENT)
+        except Exception:
+            pass
 
     def _lang_tile(self, code: str, label: str, sub: str) -> ft.Control:
         on = self.lang_choice == code

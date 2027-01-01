@@ -28,7 +28,9 @@ STEPS = 4  # 语言 / A1 / M1 / 完成
 
 # 两台设备开热点时的名字前缀（官方固件固定这样）
 AP_NAME_KEYS = {"a1": "ob_ap_a1", "m1": "ob_ap_m1"}
-WIFI_INTENT = "intent:#Intent;action=android.settings.WIFI_SETTINGS;end"
+# 安卓上没法从 Flet 打出来的包里发系统 Intent 去拉起 WLAN 面板（它的 url_launcher 只认标准 URL，
+# 之前那版用的 intent: 形式在真机上点了没有任何反应）。所以这里不再放跳转按钮，
+# 改成在页面里把进 WLAN 列表的三步摊开讲清楚。
 
 
 class OnboardingView(ft.Container):
@@ -78,7 +80,12 @@ class OnboardingView(ft.Container):
         self._overlay = ft.Container(
             expand=True,
             bgcolor=BG,
-            visible=False,
+            # 一直挂在控件树里，只用透明度和位移控制显隐：
+            # 首次 visible=False → True 挂载的子控件不会跑隐式动画，会硬闪一下。
+            visible=True,
+            opacity=0,
+            offset=ft.Offset(0, 0.04),
+            ignore_interactions=True,
             padding=ft.Padding.only(left=4, right=4, top=8, bottom=8),
         )
 
@@ -346,7 +353,7 @@ class OnboardingView(ft.Container):
                 ft.Row(
                     [
                         ft.TextButton(
-                            t("wifi_configure_for", name=name),
+                            content=ft.Text(t("wifi_configure_for", name=name)),
                             on_click=lambda e, w=which: self._open_wifi(w),
                         )
                     ]
@@ -489,12 +496,28 @@ class OnboardingView(ft.Container):
                 ],
             )
         ]
+        help_open = bool(getattr(self, "_wifi_help_open", False))
+        help_txt = ft.Text(
+            t("wifi_how_to_body", name=ap),
+            size=11,
+            color=TEXT_SUB,
+            visible=help_open,
+            opacity=1,
+            animate_opacity=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
+        )
+        self._help_txt = help_txt
         if android:
-            inner.append(
-                ft.TextButton(
-                    t("wifi_open_settings"), on_click=self._open_wifi_settings
-                )
+            help_label = ft.Text(
+                t("wifi_how_to_hide") if help_open else t("wifi_how_to"),
+                size=13,
+                weight=ft.FontWeight.W_500,
+                color=GREEN,
             )
+            self._help_label = help_label
+            inner.append(
+                ft.TextButton(content=help_label, on_click=self._toggle_wifi_help)
+            )
+            inner.append(help_txt)
         return ft.Container(
             padding=ft.Padding.symmetric(horizontal=14, vertical=10),
             border_radius=14,
@@ -502,14 +525,51 @@ class OnboardingView(ft.Container):
             content=ft.Column(spacing=2, controls=inner),
         )
 
-    def _open_wifi_settings(self, e=None):
-        """跳到系统 Wi-Fi 页面，让用户去连设备热点。
+    def _toggle_wifi_help(self, e=None):
+        """展开 / 收起「怎么进 WLAN 列表」的三步说明。
 
-        Android 的 url_launcher 能解析 intent: 形式，所以用 ACTION_WIFI_SETTINGS
-        直接落到 Wi-Fi 列表；桌面端不显示这个按钮，万一失效提示条里也写了手动路径。
+        原来那版是点一下去调系统设置，但 Flet 的 url_launcher 只认标准 URL，
+        发不了 Settings 的 Intent，在真机上就是点了没反应。与其留个死按钮，
+        不如把步骤直接摊在页面上，顺手把按钮文案换成「收起」。
         """
+        self._wifi_help_open = not getattr(self, "_wifi_help_open", False)
+        txt = getattr(self, "_help_txt", None)
+        label = getattr(self, "_help_label", None)
+        if label is not None:
+            soft_set(
+                self.page_ref,
+                label,
+                t("wifi_how_to_hide") if self._wifi_help_open else t("wifi_how_to"),
+            )
+        if txt is None:
+            return
+        if self._wifi_help_open:
+            txt.visible = True
+            txt.opacity = 0
+            txt.animate_opacity = ft.Animation(20, ft.AnimationCurve.LINEAR)
+            self._safe_update()
+            self.page_ref.run_task(self._help_fade_in, txt)
+        else:
+            txt.animate_opacity = ft.Animation(140, ft.AnimationCurve.EASE_IN)
+            txt.opacity = 0
+            self._safe_update()
+            self.page_ref.run_task(self._help_hide, txt)
+
+    async def _help_fade_in(self, txt):
+        await asyncio.sleep(0.04)
+        txt.animate_opacity = ft.Animation(200, ft.AnimationCurve.EASE_OUT)
+        txt.opacity = 1
+        self._safe_update()
+
+    async def _help_hide(self, txt):
+        await asyncio.sleep(0.15)
+        txt.visible = False
+        txt.opacity = 1
+        self._safe_update()
+
+    def _safe_update(self):
         try:
-            self.page_ref.launch_url(WIFI_INTENT)
+            self.page_ref.update()
         except Exception:
             pass
 
@@ -728,12 +788,44 @@ class OnboardingView(ft.Container):
                 card,
             ],
         )
-        self._overlay.visible = True
-        self.page_ref.update()
+        # 进场：整层已经挂在树里（见 __init__ 里的注释），这里只改透明度和位移，
+        # 隐式动画就会真的跑起来，观感和页面切换一致，不会硬闪。
+        self._overlay.ignore_interactions = False
+        self._safe_update()
+        self.page_ref.run_task(self._overlay_in)
+
+    async def _overlay_in(self):
+        # 这里不用隐式动画：这层是 Stack 里的整屏覆盖层，Flet 桌面端对它的
+        # animate_opacity 不插值，会直接跳到终值。改成自己逐帧推进，
+        # 和首页数字滚动用的是同一种做法，观感才和页面切换一致。
+        self._overlay.animate_opacity = None
+        self._overlay.animate_offset = None
+        frames = 14
+        for i in range(1, frames + 1):
+            p = i / frames
+            e = 1 - (1 - p) ** 3
+            self._overlay.opacity = e
+            self._overlay.offset = ft.Offset(0, 0.04 * (1 - e))
+            self._safe_update()
+            await asyncio.sleep(0.24 / frames)
 
     def _close_wifi(self, e=None):
-        self._overlay.visible = False
-        self.page_ref.update()
+        self.page_ref.run_task(self._overlay_out)
+
+    async def _overlay_out(self):
+        # 退场期间先吃掉点击，免得动画没完就被下面的控件误触
+        self._overlay.ignore_interactions = True
+        self._overlay.animate_opacity = None
+        self._overlay.animate_offset = None
+        frames = 10
+        for i in range(frames - 1, -1, -1):
+            e = (i / frames) ** 2
+            self._overlay.opacity = e
+            self._overlay.offset = ft.Offset(0, 0.04 * (1 - e))
+            self._safe_update()
+            await asyncio.sleep(0.18 / frames)
+        self._overlay.content = None
+        self._safe_update()
 
     def _on_wifi_done(self, ssid: str, ip: str):
         # 引导阶段不切地址：手机还挂在设备热点上，新 IP 在路由器网段，切了会连不上

@@ -97,3 +97,47 @@ def stagger_in(page: ft.Page, controls, interval: float = 0.055):
 
     page.run_task(run)
 
+
+async def swap_value(page: ft.Page, ctrl, new_value: str, dy: float = 0.28, dur_out: float = 0.07, dur_in: float = 0.17):
+    """Material 3 的内容替换：旧文字淡出并上移，新文字从下方淡入。
+
+    出场 70ms / 入场 170ms，曲线 EASE_IN → EASE_OUT，跟页面 fade through
+    同一套节奏。状态行、按钮文案、"查找设备 → 正在查找设备"这类切换都走它，
+    不要直接改 .value —— 那是硬切，看起来干硬。
+    出场刻意压得短：再长一点中间会空出一段没有文字的缝，反而更生硬。
+    """
+    if ctrl is None:
+        return
+    if getattr(ctrl, "value", None) == new_value:
+        return
+    try:
+        ctrl.animate_opacity = ft.Animation(int(dur_out * 1000), ft.AnimationCurve.EASE_IN)
+        ctrl.animate_offset = ft.Animation(int(dur_out * 1000), ft.AnimationCurve.EASE_IN)
+        ctrl.opacity = 0
+        ctrl.offset = ft.Offset(0, -dy)
+        page.update()
+    except Exception:
+        return
+    await asyncio.sleep(dur_out)
+
+    try:
+        ctrl.value = new_value
+        ctrl.offset = ft.Offset(0, dy)
+        ctrl.animate_opacity = ft.Animation(int(dur_in * 1000), ft.AnimationCurve.EASE_OUT)
+        ctrl.animate_offset = ft.Animation(int(dur_in * 1000), ft.AnimationCurve.EASE_OUT)
+        ctrl.opacity = 1
+        ctrl.offset = ft.Offset(0, 0)
+        page.update()
+    except Exception:
+        pass
+    await asyncio.sleep(dur_in)
+
+
+def soft_set(page: ft.Page, ctrl, new_value: str, dy: float = 0.35):
+    """swap_value 的同步壳：文案一样就什么都不做，不一样就丢给 page 跑动画。"""
+    if ctrl is None:
+        return
+    if getattr(ctrl, "value", None) == new_value:
+        return
+    page.run_task(swap_value, page, ctrl, new_value, dy)
+

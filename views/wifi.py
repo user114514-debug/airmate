@@ -18,7 +18,7 @@ import flet as ft
 
 from device import DeviceError
 from i18n import t
-from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB
+from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB, soft_set
 
 GREEN = "#1F8A5B"
 RED = "#B3261E"
@@ -106,18 +106,18 @@ class WifiCard(ft.Container):
     async def _refresh(self):
         link = self.state.get("link")
         if link is None:
-            self.cur_text.value = t("wifi_none_net")
+            soft_set(self.page_ref, self.cur_text, t("wifi_none_net"))
             self._update()
             return
         try:
             info = await asyncio.to_thread(link.wifi_state, self.which)
         except DeviceError as ex:
-            self.cur_text.value = str(ex)
+            soft_set(self.page_ref, self.cur_text, str(ex))
             self.cur_text.color = TEXT_SUB
             self._update()
             return
         except Exception:
-            self.cur_text.value = t("wifi_none_net")
+            soft_set(self.page_ref, self.cur_text, t("wifi_none_net"))
             self._update()
             return
         ssid = info.get("ssid") or ""
@@ -128,12 +128,12 @@ class WifiCard(ft.Container):
                 bits.append(ip)
             if info.get("ap_active"):
                 bits.append(t("wifi_ap_tag"))
-            self.cur_text.value = " · ".join(bits)
+            soft_set(self.page_ref, self.cur_text, " · ".join(bits))
             self.cur_text.color = GREEN
             if not self.ssid_field.value:
                 self.ssid_field.value = ssid
         else:
-            self.cur_text.value = t("wifi_none_net")
+            soft_set(self.page_ref, self.cur_text, t("wifi_none_net"))
             self.cur_text.color = TEXT_SUB
         self._update()
 
@@ -143,7 +143,7 @@ class WifiCard(ft.Container):
             return
         self.busy = True
         self.scan_btn.disabled = True
-        self.note.value = t("wifi_scanning")
+        soft_set(self.page_ref, self.note, t("wifi_scanning"))
         self.note.color = TEXT_SUB
         self._update()
         nets: list = []
@@ -161,15 +161,15 @@ class WifiCard(ft.Container):
         self.busy = False
         self.scan_btn.disabled = False
         if err:
-            self.note.value = err
+            soft_set(self.page_ref, self.note, err)
             self.note.color = RED
             self.net_col.visible = False
         elif not nets:
-            self.note.value = t("wifi_no_result")
+            soft_set(self.page_ref, self.note, t("wifi_no_result"))
             self.note.color = TEXT_SUB
             self.net_col.visible = False
         else:
-            self.note.value = ""
+            soft_set(self.page_ref, self.note, "")
             self.net_col.controls = [self._row(n) for n in nets[:20]]
             self.net_col.visible = True
         self._update()
@@ -197,7 +197,7 @@ class WifiCard(ft.Container):
 
     def _pick(self, ssid: str):
         self.ssid_field.value = ssid
-        self.note.value = ""
+        soft_set(self.page_ref, self.note, "")
         self._update()
 
     # ---------- 写 WiFi ----------
@@ -207,24 +207,24 @@ class WifiCard(ft.Container):
         ssid = (self.ssid_field.value or "").strip()
         pw = self.pw_field.value or ""
         if not ssid:
-            self.note.value = t("wifi_need_ssid")
+            soft_set(self.page_ref, self.note, t("wifi_need_ssid"))
             self.note.color = RED
             self._update()
             return
         if pw and not (8 <= len(pw) <= 63):
-            self.note.value = t("wifi_pw_bad")
+            soft_set(self.page_ref, self.note, t("wifi_pw_bad"))
             self.note.color = RED
             self._update()
             return
         link = self.state.get("link")
         if link is None:
-            self.note.value = t("wifi_none_net")
+            soft_set(self.page_ref, self.note, t("wifi_none_net"))
             self.note.color = RED
             self._update()
             return
         self.busy = True
         self.connect_btn.disabled = True
-        self.note.value = t("wifi_connecting")
+        soft_set(self.page_ref, self.note, t("wifi_connecting"))
         self.note.color = TEXT_SUB
         self._update()
         try:
@@ -232,14 +232,14 @@ class WifiCard(ft.Container):
         except DeviceError as ex:
             self.busy = False
             self.connect_btn.disabled = False
-            self.note.value = str(ex)
+            soft_set(self.page_ref, self.note, str(ex))
             self.note.color = RED
             self._update()
             return
         except Exception:
             self.busy = False
             self.connect_btn.disabled = False
-            self.note.value = t("wifi_fail")
+            soft_set(self.page_ref, self.note, t("wifi_fail"))
             self.note.color = RED
             self._update()
             return
@@ -247,10 +247,10 @@ class WifiCard(ft.Container):
         self.connect_btn.disabled = False
         if res.get("ok"):
             ip = res.get("ip") or ""
-            self.note.value = t("wifi_ok", ssid=ssid, ip=ip) if ip else t("wifi_ok_no_ip", ssid=ssid)
+            soft_set(self.page_ref, self.note, t("wifi_ok", ssid=ssid, ip=ip) if ip else t("wifi_ok_no_ip", ssid=ssid))
             self.note.color = GREEN
             self.pw_field.value = ""
-            self.cur_text.value = " · ".join([b for b in [ssid, ip] if b])
+            soft_set(self.page_ref, self.cur_text, " · ".join([b for b in [ssid, ip] if b]))
             self.cur_text.color = GREEN
             if self.on_done is not None:
                 try:
@@ -258,7 +258,7 @@ class WifiCard(ft.Container):
                 except Exception:
                     pass
         else:
-            self.note.value = t("wifi_fail")
+            soft_set(self.page_ref, self.note, t("wifi_fail"))
             self.note.color = RED
         self._update()
 

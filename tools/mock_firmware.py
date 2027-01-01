@@ -103,6 +103,9 @@ def _sync_fan():
 # 联动的桩数据：字段名照官方社区固件的 binding / linkage 两个域。
 # 只用于本地验证界面渲染，不代表任何真实设备读数。
 BIND = {"peers": [], "members": [], "group": "", "max_peers": 4, "revision": 1}
+# 定时任务的桩：结构照官方前端 automation.js 的 task 形状
+# {id, trigger: once|weekly|countdown|power, seconds|days|minute|at, enabled, action, params}
+SCHED = {"tasks": [], "next_id": 1, "version": 1, "max_tasks": 8}
 LINK = {
     "revision": 1,
     "enabled": False,
@@ -149,8 +152,49 @@ def do_command(action: str, params: dict) -> dict:
                     "wifi.scan", "wifi.scan.get", "config.set", "config.get",
                     "binding.get", "binding.set", "binding.status.get",
                     "binding.probe", "linkage.get", "linkage.set",
+                    "schedules.get", "schedules.put", "schedules.delete",
+                    "schedules.enable",
                 ],
             }
+        if action == "schedules.get":
+            return {
+                "tasks": [dict(x) for x in SCHED["tasks"]],
+                "version": SCHED["version"],
+                "max_tasks": SCHED["max_tasks"],
+            }
+        if action == "schedules.put":
+            task = dict(params or {})
+            tid = task.get("id")
+            if tid is None:
+                tid = SCHED["next_id"]
+                SCHED["next_id"] += 1
+            task["id"] = tid
+            SCHED["tasks"] = [x for x in SCHED["tasks"] if x.get("id") != tid]
+            SCHED["tasks"].append(task)
+            SCHED["version"] += 1
+            # 落一行日志，本地验证"点了按钮到底有没有写到固件"时有据可查
+            try:
+                from pathlib import Path as _P
+
+                log = _P(__file__).resolve().parent.parent / "_sched.log"
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(f"put {task}\n")
+            except Exception:
+                pass
+            return {"id": tid, "version": SCHED["version"]}
+        if action == "schedules.delete":
+            tid = (params or {}).get("id")
+            SCHED["tasks"] = [x for x in SCHED["tasks"] if x.get("id") != tid]
+            SCHED["version"] += 1
+            return {"id": tid, "version": SCHED["version"]}
+        if action == "schedules.enable":
+            tid = (params or {}).get("id")
+            on = bool((params or {}).get("enabled", True))
+            for x in SCHED["tasks"]:
+                if x.get("id") == tid:
+                    x["enabled"] = on
+            SCHED["version"] += 1
+            return {"id": tid, "enabled": on}
         if action == "fan.set":
             if "on" in params:
                 ST["fan_on"] = bool(params["on"])

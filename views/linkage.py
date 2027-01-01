@@ -12,6 +12,7 @@ import asyncio
 
 import flet as ft
 
+from device import scan_lan
 from i18n import t
 from theme import (
     CARD_BG,
@@ -24,6 +25,7 @@ from theme import (
     T_BASE,
     TEXT_MAIN,
     TEXT_SUB,
+    soft_set,
 )
 
 GREEN = "#1F8A5B"
@@ -498,6 +500,14 @@ class LinkagePanel(ft.Container):
         )
         self.add_note = ft.Text("", size=11, color=TEXT_SUB)
 
+        # 不用手打 12 位 MAC：扫局域网，把扫到的 M1 直接填成数据源
+        self.auto_txt = ft.Text(t("lk_auto_pair"), size=13)
+        self.auto_btn = ft.TextButton(
+            content=self.auto_txt,
+            icon=ft.Icons.TRAVEL_EXPLORE,
+            on_click=self._auto_pair,
+        )
+
         sources = self._section(
             t("lk_sources"),
             ft.Text(t("lk_sources_desc"), size=11, color=TEXT_SUB),
@@ -507,13 +517,14 @@ class LinkagePanel(ft.Container):
             self.ip_in,
             ft.Row(
                 [
+                    self.auto_btn,
+                    ft.Container(expand=True),
                     ft.TextButton(
                         content=ft.Text(t("lk_add_btn"), size=13),
                         on_click=self._add_peer,
                         disabled=len(peers) >= cap,
-                    )
+                    ),
                 ],
-                alignment=ft.MainAxisAlignment.END,
             ),
             self.add_note,
         )
@@ -803,6 +814,66 @@ class LinkagePanel(ft.Container):
         self.binding["peers"] = peers
         self.dirty_binding = True
         self._render()
+
+    # ---- 自动配对：扫局域网找 M1，直接用它的 MAC 建数据源 ----
+    def _a1_mac(self) -> str:
+        st = ((self.state.get("dev") or {}).get("a1") or {}).get("st") or {}
+        return normalize_mac(str(st.get("device_id") or ""))
+
+    def _a1_host(self) -> str:
+        host = ((self.state.get("dev") or {}).get("a1") or {}).get("host") or ""
+        return host.split(":")[0].strip()
+
+    def _auto_pair(self, e):
+        self.page_ref.run_task(self._auto_pair_task)
+
+    async def _auto_pair_task(self):
+        page = self.page_ref
+        soft_set(page, self.auto_txt, t("lk_auto_scanning"))
+        self.add_note.value = t("lk_auto_scanning")
+        self.add_note.color = TEXT_SUB
+        self._safe_update()
+        try:
+            res = await asyncio.to_thread(scan_lan)
+        except Exception:
+            res = {}
+        soft_set(page, self.auto_txt, t("lk_auto_pair"))
+
+        a1_mac = self._a1_mac()
+        a1_host = self._a1_host()
+        have = {(p.get("mac") or "") for p in (self.binding.get("peers") or [])}
+        hits: list[tuple[str, str]] = []
+        for d in res.get("devices") or []:
+            mac = normalize_mac(str(d.get("device_id") or ""))
+            host = str(d.get("host") or "").split(":")[0]
+            if not mac or not host or mac == a1_mac or host == a1_host or mac in have:
+                continue
+            hits.append((mac, host))
+        if not hits:
+            self.add_note.value = t("lk_auto_none")
+            self.add_note.color = AMBER
+            self._safe_update()
+            return
+
+        mac, ip = hits[0]
+        peers = list(self.binding.get("peers") or [])
+        peers.append(
+            {
+                "mac": mac,
+                "ip": ip,
+                "kind": 1,
+                "force_mqtt": False,
+                "recovery": True,
+                "timeout_ms": 1000,
+                "recovery_seconds": 60,
+            }
+        )
+        self.binding["peers"] = peers
+        self.dirty_binding = True
+        self._render()
+        self.add_note.value = t("lk_auto_ok", m=pretty_mac(mac))
+        self.add_note.color = GREEN
+        self._safe_update()
 
     def _probe(self, mac: str):
         self.page_ref.run_task(self._probe_task, mac)

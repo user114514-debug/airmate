@@ -905,6 +905,41 @@ class HomeView(ft.Column):
             return 80
         return 100
 
+    def _speed_shown(self) -> float | None:
+        """当前风速文字里的数字；显示的是"关机"这类词时返回 None。"""
+        raw = str(self.speed_text.value or "").strip()
+        if raw.endswith("%"):
+            raw = raw[:-1]
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    async def _roll_speed(self, pct: int):
+        """风速读数的切换动画，跟空气质量走同一套。
+
+        自动模式下固件每隔几秒自己调一档，用换字的淡换动画会变成
+        "数字一直往上顶一下"，很硬。这里跟 AQI 完全一致：
+        平滑 = 0.5s 插值滚到新值，逐位 / 关闭按设置走。
+        """
+        pct = max(0, min(100, int(pct)))
+        want = f"{pct}%"
+        cur = self._speed_shown()
+        style = self.state.get("num_style", "tween")
+        if cur is None or style == "none" or abs(cur - pct) < 0.5:
+            if str(self.speed_text.value) != want:
+                self.speed_text.value = want
+                self.page_ref.update()
+            return
+        await tween_number(
+            self.page_ref,
+            self.speed_text,
+            cur,
+            float(pct),
+            lambda v: f"{int(round(v))}%",
+            duration=0.5,
+        )
+
     async def _apply_hw_speed(self, pct: int):
         """把设备上报的实际风速显示出来。
 
@@ -918,7 +953,7 @@ class HomeView(ft.Column):
         if int(self.speed_slider.value or 0) != pct:
             self.speed_slider.value = float(pct)
         self.page_ref.update()
-        await swap_text(self.page_ref, self.speed_text, f"{pct}%", dy=0.3)
+        await self._roll_speed(pct)
 
     async def _poll(self):
         """把 device.Link 轮询到的真值推到界面（数据本身在后台线程写 STATE）。
@@ -1101,8 +1136,7 @@ class HomeView(ft.Column):
                 if int(self.speed_slider.value or 0) != sp:
                     self.speed_slider.value = float(sp)
                 if self.speed_text.value != f"{sp}%":
-                    self.page_ref.update()
-                    await swap_text(self.page_ref, self.speed_text, f"{sp}%", dy=0.3)
+                    await self._roll_speed(sp)
 
         # AQI / PM2.5：只有有效数据源才推，否则整个读数位落空
         if s.get("m1_ready"):
@@ -1369,7 +1403,27 @@ class HomeView(ft.Column):
         self.auto_hint.value = t("hint_boost")
         self._paint_boost()
         self.page_ref.update()
+        self.page_ref.run_task(self._boost_arm, 1800, int(self.state.get("boost_prev_speed", 45)))
         self.page_ref.run_task(self._boost_loop, self.state["boost_gen"])
+
+    async def _boost_arm(self, seconds: int, prev: int):
+        """把"到点回原风速"也写成固件倒计时任务：App 关了也能回落。"""
+        link = self.state.get("link")
+        if link is None or self.state.get("demo_mode"):
+            return
+        try:
+            await asyncio.to_thread(link.countdown_set, seconds, "fan.set", {"speed": int(prev)})
+        except Exception:
+            pass
+
+    async def _boost_clear(self, prev: int):
+        link = self.state.get("link")
+        if link is None or self.state.get("demo_mode"):
+            return
+        try:
+            await asyncio.to_thread(link.countdown_clear, "fan.set", {"speed": int(prev)})
+        except Exception:
+            pass
 
     async def _boost_loop(self, gen: int):
         while (
@@ -1395,6 +1449,7 @@ class HomeView(ft.Column):
         self._send_speed(prev)
         self._paint_boost()
         self.page_ref.update()
+        self.page_ref.run_task(self._boost_clear, prev)
         await swap_text(self.page_ref, self.speed_text, f"{prev}%")
         await swap_text(
             self.page_ref, self.auto_hint, t("hint_manual", n=prev), dy=0.3
@@ -1407,6 +1462,7 @@ class HomeView(ft.Column):
         self.state["boost_left"] = 0
         self.speed_slider.value = prev
         self._send_speed(prev)
+        self.page_ref.run_task(self._boost_clear, prev)
         self.speed_text.value = f"{prev}%"
         self.auto_hint.value = t("hint_manual", n=prev)
         self._paint_boost()
@@ -1595,6 +1651,7 @@ class HomeView(ft.Column):
             self.cd_status.value = t("cancelled")
             self.cd_status.color = TEXT_SUB
             self.page_ref.update()
+            self.page_ref.run_task(self._cd_clear)
             return
         self.state["countdown_left"] = seconds
         self.state["countdown_end"] = time.monotonic() + seconds
@@ -1604,7 +1661,30 @@ class HomeView(ft.Column):
         self.cd_clock.ss.value = f"{seconds % 60:02d}"
         self.cd_clock.visible = True
         self.page_ref.update()
+        # 同时写一条倒计时任务进固件：手机被系统杀掉、App 关了，到点照样关机
+        self.page_ref.run_task(self._cd_arm, seconds)
         self.page_ref.run_task(self._countdown_loop, gen)
+
+    async def _cd_arm(self, seconds: int):
+        link = self.state.get("link")
+        self.state["cd_fw"] = False
+        if link is None or self.state.get("demo_mode"):
+            return
+        try:
+            await asyncio.to_thread(link.countdown_set, seconds, "fan.set", {"on": False})
+            self.state["cd_fw"] = True
+        except Exception:
+            self.state["cd_fw"] = False
+
+    async def _cd_clear(self):
+        link = self.state.get("link")
+        self.state["cd_fw"] = False
+        if link is None or self.state.get("demo_mode"):
+            return
+        try:
+            await asyncio.to_thread(link.countdown_clear, "fan.set", {"on": False})
+        except Exception:
+            pass
 
     async def _countdown_loop(self, gen: int):
         while (
@@ -1627,7 +1707,16 @@ class HomeView(ft.Column):
         self.cd_clock.visible = False
         self.cd_status.value = t("time_up_off")
         self.cd_status.color = TEXT_SUB
-        # 到点真的关机：发固件命令，不是只改界面
+        self.page_ref.update()
+        if self.state.get("cd_fw"):
+            # 固件负责关机：这里只等它落地，然后把真实状态拉回来
+            await asyncio.sleep(1.5)
+            try:
+                self.state["link"].nudge()
+            except Exception:
+                pass
+            return
+        # 没写进固件（演示模式 / 写入失败）才本地兜底关机
         self._send("fan.set", {"on": False}, ("power", False))
         self.state["power"] = False
         self._power_last = False

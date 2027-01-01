@@ -7,7 +7,7 @@ import asyncio
 import flet as ft
 
 from i18n import lang, set_lang, t
-from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB
+from theme import CARD_BG, CARD_RADIUS, SHADOW_SOFT, TEXT_MAIN, TEXT_SUB, soft_set
 from views.linkage import LinkagePanel
 
 GREEN = "#1F8A5B"
@@ -174,6 +174,7 @@ class SettingsView(ft.Column):
                     self.scan_note,
                     self.save_note,
                     ft.Text(t("m1_lock_note"), size=11, color=TEXT_SUB),
+                    ft.Text(t("dhcp_hint"), size=11, color=TEXT_SUB),
                 ],
             ),
         )
@@ -252,7 +253,7 @@ class SettingsView(ft.Column):
         """
         if ip:
             self.a1_field.value = ip
-        self.save_note.value = t("wifi_ip_switch")
+        soft_set(self.page_ref, self.save_note, t("wifi_ip_switch"))
         self.save_note.color = TEXT_SUB
         try:
             self.page_ref.update()
@@ -302,6 +303,7 @@ class SettingsView(ft.Column):
                 st.get("name") or "",
                 st.get("version") or "",
                 st.get("ip") or a1.get("host") or "",
+                f"MAC {st.get('device_id')}" if st.get("device_id") else "",
             ]
             self.a1_status.value = " · ".join([b for b in bits if b])
             self.a1_status.color = GREEN
@@ -319,6 +321,7 @@ class SettingsView(ft.Column):
                 st.get("name") or "",
                 st.get("version") or "",
                 st.get("ip") or m1.get("host") or "",
+                f"MAC {st.get('device_id')}" if st.get("device_id") else "",
             ]
             self.m1_status.value = " · ".join([b for b in bits if b])
             self.m1_status.color = GREEN
@@ -332,12 +335,12 @@ class SettingsView(ft.Column):
     def _save_hosts(self, e):
         save = self.state.get("save_hosts")
         if not callable(save):
-            self.save_note.value = t("save_failed")
+            soft_set(self.page_ref, self.save_note, t("save_failed"))
             self.save_note.color = RED
             self.page_ref.update()
             return
         save(self.a1_field.value or "", "", self.m1_field.value or "", "")
-        self.save_note.value = t("saved_probing")
+        soft_set(self.page_ref, self.save_note, t("saved_probing"))
         self.save_note.color = TEXT_SUB
         self.page_ref.update()
 
@@ -355,7 +358,7 @@ class SettingsView(ft.Column):
         self.scan_btn.disabled = True
         self.scan_box.visible = False
         self.scan_box.controls = []
-        self.scan_note.value = t("device_scanning")
+        soft_set(self.page_ref, self.scan_note, t("device_scanning"))
         self.scan_note.color = TEXT_SUB
         self._upd()
         self.page_ref.run_task(self._scan_task)
@@ -373,12 +376,12 @@ class SettingsView(ft.Column):
         prefix = res.get("prefix") or ""
         devices = res.get("devices") or []
         if not prefix:
-            self.scan_note.value = t("device_no_lan")
+            soft_set(self.page_ref, self.scan_note, t("device_no_lan"))
             self.scan_note.color = RED
             self._upd()
             return
         if not devices:
-            self.scan_note.value = t("device_find_none", p=prefix)
+            soft_set(self.page_ref, self.scan_note, t("device_find_none", p=prefix))
             self.scan_note.color = RED
             self._upd()
             return
@@ -394,7 +397,7 @@ class SettingsView(ft.Column):
                 self.a1_field.value = d["host"]
             else:
                 self.m1_field.value = d["host"]
-            self.scan_note.value = t("device_found_auto", h=d["host"])
+            soft_set(self.page_ref, self.scan_note, t("device_found_auto", h=d["host"]))
             self.scan_note.color = GREEN
             self._save_hosts(None)
             self._upd()
@@ -421,7 +424,7 @@ class SettingsView(ft.Column):
             )
         self.scan_box.controls = rows
         self.scan_box.visible = True
-        self.scan_note.value = t("device_found_multi", n=len(devices))
+        soft_set(self.page_ref, self.scan_note, t("device_found_multi", n=len(devices)))
         self.scan_note.color = TEXT_SUB
         self._upd()
 
@@ -431,7 +434,7 @@ class SettingsView(ft.Column):
             self.m1_field.value = d["host"]
         else:
             self.a1_field.value = d["host"]
-        self.scan_note.value = t("device_found_auto", h=d["host"])
+        soft_set(self.page_ref, self.scan_note, t("device_found_auto", h=d["host"]))
         self.scan_note.color = GREEN
         self._save_hosts(None)
         self._upd()

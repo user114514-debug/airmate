@@ -20,3 +20,4 @@ assets/_raw_icon.png
 .vscode/
 .idea/
 .DS_Store
+history.json

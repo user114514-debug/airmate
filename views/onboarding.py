@@ -14,7 +14,7 @@ import asyncio
 import flet as ft
 
 from i18n import lang, set_lang, t
-from theme import TEXT_MAIN, TEXT_SUB
+from theme import EASE, T_FAST, TEXT_MAIN, TEXT_SUB, soft_set
 
 GREEN = "#1F8A5B"
 BG = "#F2F3F7"
@@ -96,7 +96,20 @@ class OnboardingView(ft.Container):
         self._render()
 
     # ---------- 渲染 ----------
-    def _render(self):
+    def _render(self, full: bool = False):
+        s = self.step
+        which = "a1" if s == 2 else ("m1" if s == 3 else None)
+        # 同一步里只是配对状态变了（扫描中 → 已连接），就别整页重建：
+        # 重建会让卡片和按钮整体闪一下，看起来干硬。改成只替换文字并走淡入淡出。
+        if (
+            not full
+            and which
+            and getattr(self, "_rendered_step", None) == s
+            and getattr(self, "_pair_refs", None)
+            and self._pair_refs.get("which") == which
+        ):
+            self._sync_pair(which)
+            return
         try:
             self.body.content = ft.Column(
                 spacing=16,
@@ -105,8 +118,130 @@ class OnboardingView(ft.Container):
             )
             self.footer.controls = self._footer_controls()
             self.dots.controls = self._dot_controls()
+            self._rendered_step = s
         except Exception as ex:  # noqa: BLE001
             self._log(f"render step={self.step}: {type(ex).__name__}: {ex}")
+
+    def _cand_controls(self, which: str) -> list[ft.Control]:
+        """扫到多台设备时列成可选行：点哪台就用哪台继续配对。
+
+        单台的情况不列——直接自动填好，不要让用户多点一下。
+        """
+        cands = self.state.get(f"onb_{which}_cands") or []
+        if not cands:
+            return []
+        rows: list[ft.Control] = []
+        for dev in cands:
+            host = dev.get("host") or ""
+            name = dev.get("name") or dev.get("model") or ""
+            rows.append(
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+                    border_radius=12,
+                    bgcolor=FILL,
+                    on_click=lambda e, h=host: self.page_ref.run_task(
+                        self._choose, which, h
+                    ),
+                    content=ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.Icon(ft.Icons.WIFI_TETHERED, size=16, color=MUTED),
+                            ft.Text(host, size=12, weight=ft.FontWeight.W_600, color=TEXT_MAIN),
+                            ft.Text(name, size=12, color=TEXT_SUB),
+                        ],
+                    ),
+                )
+            )
+        return [
+            ft.Column(spacing=8, controls=rows),
+        ]
+
+    async def _choose(self, which: str, host: str):
+        """从候选列表里点了某台：写地址、真探一次，通了才算配对完成。"""
+        self.state[f"onb_{which}_cands"] = []
+        patch = self.state.get("patch_host")
+        if callable(patch):
+            try:
+                patch(which, host)
+            except Exception as ex:  # noqa: BLE001
+                self._log(f"patch_host {which}: {type(ex).__name__}: {ex}")
+        self._render(full=True)
+        self.page_ref.update()
+        await self._connect(which)
+
+    def _pair_status(self, which: str, name: str) -> tuple[str, str]:
+        """配对卡的（状态文案, 状态点颜色）。构建 body 和就地同步都走这里，保证一致。"""
+        phase = self.phase[which]
+        dev = (self.state.get("dev") or {}).get(which, {}) or {}
+        ip = dev.get("host") or ("192.168.0.1" if which == "a1" else "10.0.0.1")
+        if phase == "idle":
+            err = self.state.get(f"onb_{which}_err") or ""
+            if err:
+                return err, RED
+            return "—", "#D5DAE3"
+        if phase == "scanning":
+            return t("ob_scanning"), AMBER
+        if phase == "found":
+            return t("ob_found", name=name, ip=ip), GREEN
+        if phase == "connecting":
+            return t("ob_connecting"), AMBER
+        if phase == "failed":
+            err = self.state.get(f"onb_{which}_err") or t("ob_failed")
+            return f"{t('ob_failed')} · {err}", RED
+        return t("ob_connected"), GREEN
+
+    def _sync_pair(self, which: str):
+        """配对状态就地更新：状态文字淡换、状态点与图标底色渐变、主按钮文案淡换。"""
+        refs = getattr(self, "_pair_refs", None) or {}
+        status, dot_color = self._pair_status(which, refs.get("name") or "")
+        phase = self.phase[which]
+        soft_set(self.page_ref, refs.get("status"), status)
+        if refs.get("dot") is not None:
+            refs["dot"].bgcolor = dot_color
+        if refs.get("icon_box") is not None:
+            refs["icon_box"].bgcolor = "#DCF0E4" if phase != "idle" else FILL
+        if refs.get("icon") is not None:
+            refs["icon"].color = GREEN if phase != "idle" else MUTED
+        refs["phase"] = phase
+        try:
+            self.page_ref.update()
+        except Exception:
+            pass
+        self._sync_footer(which)
+
+    def _pair_action(self, which: str):
+        """配对页主按钮在这个 phase 下的（文案, 动作）。"""
+        phase = self.phase[which]
+        if phase == "connected":
+            s = self.step
+            return t("ob_next"), (lambda e: self._go(s + 1))
+        if phase == "found":
+            label = t("ob_connect")
+            return label, (lambda e: self.page_ref.run_task(self._connect, which))
+        if phase == "connecting":
+            return t("ob_connecting"), None
+        if phase == "scanning":
+            return t("ob_scanning"), None
+        if phase == "failed":
+            label = t("ob_retry")
+            return label, (lambda e: self.page_ref.run_task(self._connect, which))
+        label = t("ob_find_device")
+        return label, (lambda e: self.page_ref.run_task(self._scan, which))
+
+    def _sync_footer(self, which: str):
+        """只换主按钮的文案与可用状态，不重建 footer。"""
+        btn = getattr(self, "_p_btn", None)
+        txt = getattr(self, "_p_txt", None)
+        if btn is None or txt is None:
+            return
+        label, action = self._pair_action(which)
+        btn.disabled = action is None
+        btn.on_click = action
+        soft_set(self.page_ref, txt, label)
+        try:
+            self.page_ref.update()
+        except Exception:
+            pass
 
     def _step_controls(self) -> list[ft.Control]:
         s = self.step
@@ -204,23 +339,7 @@ class OnboardingView(ft.Container):
                 icon = ft.Icons.SENSORS
 
             phase = self.phase[which]
-            if phase == "idle":
-                err = self.state.get(f"onb_{which}_err") or ""
-                if err:
-                    status, dot_color = err, RED
-                else:
-                    status, dot_color = "—", "#D5DAE3"
-            elif phase == "scanning":
-                status, dot_color = t("ob_scanning"), AMBER
-            elif phase == "found":
-                status, dot_color = t("ob_found", name=name, ip=ip), GREEN
-            elif phase == "connecting":
-                status, dot_color = t("ob_connecting"), AMBER
-            elif phase == "failed":
-                err = self.state.get(f"onb_{which}_err") or t("ob_failed")
-                status, dot_color = f"{t('ob_failed')} · {err}", RED
-            else:
-                status, dot_color = t("ob_connected"), GREEN
+            status, dot_color = self._pair_status(which, name)
 
             tail: list[ft.Control] = []
             tail = [
@@ -234,10 +353,44 @@ class OnboardingView(ft.Container):
                 )
             ]
 
+            status_txt = ft.Text(status, size=12, color=TEXT_SUB)
+            dot = ft.Container(
+                width=8,
+                height=8,
+                border_radius=999,
+                bgcolor=dot_color,
+                animate=ft.Animation(T_FAST, EASE),
+            )
+            icon_ctrl = ft.Icon(
+                icon,
+                size=22,
+                color=GREEN if phase != "idle" else MUTED,
+            )
+            icon_box = ft.Container(
+                width=46,
+                height=46,
+                border_radius=14,
+                bgcolor="#DCF0E4" if phase != "idle" else FILL,
+                alignment=ft.Alignment.CENTER,
+                animate=ft.Animation(T_FAST, EASE),
+                content=icon_ctrl,
+            )
+            # 留着引用：同一步里 phase 变化时只改这些，不重建整页
+            self._pair_refs = {
+                "which": which,
+                "name": name,
+                "status": status_txt,
+                "dot": dot,
+                "icon_box": icon_box,
+                "icon": icon_ctrl,
+                "phase": phase,
+            }
+
             return [
                 ft.Container(height=6),
                 ft.Text(title, size=22, weight=ft.FontWeight.W_700, color=TEXT_MAIN),
                 ft.Text(desc, size=12, color=TEXT_SUB),
+                *self._cand_controls(which),
                 ft.Container(
                     padding=18,
                     border_radius=18,
@@ -253,18 +406,7 @@ class OnboardingView(ft.Container):
                         spacing=14,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Container(
-                                width=46,
-                                height=46,
-                                border_radius=14,
-                                bgcolor="#DCF0E4" if phase != "idle" else FILL,
-                                alignment=ft.Alignment.CENTER,
-                                content=ft.Icon(
-                                    icon,
-                                    size=22,
-                                    color=GREEN if phase != "idle" else MUTED,
-                                ),
-                            ),
+                            icon_box,
                             ft.Column(
                                 spacing=3,
                                 expand=True,
@@ -275,15 +417,10 @@ class OnboardingView(ft.Container):
                                         weight=ft.FontWeight.W_600,
                                         color=TEXT_MAIN,
                                     ),
-                                    ft.Text(status, size=12, color=TEXT_SUB),
+                                    status_txt,
                                 ],
                             ),
-                            ft.Container(
-                                width=8,
-                                height=8,
-                                border_radius=999,
-                                bgcolor=dot_color,
-                            ),
+                            dot,
                         ],
                     ),
                 ),
@@ -427,10 +564,9 @@ class OnboardingView(ft.Container):
         return out
 
     def _primary(self, label: str, on_click, enabled: bool = True) -> ft.Control:
+        txt = ft.Text(label, size=15, weight=ft.FontWeight.W_600, color="#FFFFFF")
         btn = ft.FilledButton(
-            content=ft.Text(
-                label, size=15, weight=ft.FontWeight.W_600, color="#FFFFFF"
-            ),
+            content=txt,
             on_click=on_click if enabled else None,
             disabled=not enabled,
             height=50,
@@ -441,6 +577,9 @@ class OnboardingView(ft.Container):
                 padding=ft.Padding.symmetric(horizontal=24, vertical=12),
             ),
         )
+        # 记下当前页的主按钮：配对中改文案时直接对它做替换，不重建 footer
+        self._p_btn = btn
+        self._p_txt = txt
         # 外面套一层 Row：Column 里子控件的 expand 是纵向，套 Row 才能横向撑满
         return ft.Row([btn], spacing=0)
 
@@ -468,22 +607,7 @@ class OnboardingView(ft.Container):
             ]
         if s in (2, 3):
             which = "a1" if s == 2 else "m1"
-            phase = self.phase[which]
-            if phase == "connected":
-                label, action = t("ob_next"), lambda e: self._go(s + 1)
-            elif phase == "found":
-                label = t("ob_connect")
-                action = lambda e: self.page_ref.run_task(self._connect, which)
-            elif phase == "connecting":
-                label, action = t("ob_connecting"), None
-            elif phase == "scanning":
-                label, action = t("ob_scanning"), None
-            elif phase == "failed":
-                label = t("ob_retry")
-                action = lambda e: self.page_ref.run_task(self._connect, which)
-            else:
-                label = t("ob_find_device")
-                action = lambda e: self.page_ref.run_task(self._scan, which)
+            label, action = self._pair_action(which)
             return [
                 self._primary(label, action, enabled=action is not None),
                 ft.Row(
@@ -650,10 +774,19 @@ class OnboardingView(ft.Container):
         if not hits and len(devices) == 1:
             # 有些固件的 model 字段是空的，只有一台时按用户选的那台算
             hits = devices
-
+        if len(hits) > 1:
+            # 连着好几台：别替用户挑，列出来让他点，点了才写地址
+            self.phase[which] = "idle"
+            self.state[f"onb_{which}"] = "idle"
+            self.state[f"onb_{which}_cands"] = hits
+            self.state[f"onb_{which}_err"] = t("ob_scan_multi", n=len(hits))
+            self._render(full=True)
+            self.page_ref.update()
+            return
         if not hits:
             self.phase[which] = "idle"
             self.state[f"onb_{which}"] = "idle"
+            self.state[f"onb_{which}_cands"] = []
             self.state[f"onb_{which}_err"] = (
                 t("ob_scan_no_lan")
                 if not res.get("prefix")
@@ -710,6 +843,7 @@ class OnboardingView(ft.Container):
         self.phase[which] = "connected"
         self.state[f"onb_{which}"] = "connected"
         self.state[f"onb_{which}_err"] = ""
+        self.state[f"onb_{which}_cands"] = []
         self._render()
         self.page_ref.update()
 

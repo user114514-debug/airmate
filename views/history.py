@@ -162,7 +162,10 @@ class HistoryView(ft.Column):
         if demo and has_data:
             self.note_text.value = t("hist_note_demo")
         else:
-            self.note_text.value = t("hist_note") if has_data else t("hist_note_off")
+            note = t("hist_note") if has_data else t("hist_note_off")
+            if has_data and self.state.get("history_resumed"):
+                note = f"{note} {t('hist_resumed')}"
+            self.note_text.value = note
         if has_data:
             self.bars_holder.content = self._bars(values)
             self.peak_text.value = t("hist_peak", n=f"{max(values):.0f}")

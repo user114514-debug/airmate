@@ -44,11 +44,13 @@ status 关键字段（device_status.c encode_a1 核实）
 from __future__ import annotations
 
 import json
+import select
 import socket
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
+from pathlib import Path
 
 import httpx
 
@@ -110,7 +112,7 @@ def _tcp_open(host: str, port: int, timeout: float) -> bool:
     """先做一次纯 TCP connect 探测。
 
     比直接发 HTTP 快一个量级：不在线的主机在 connect 阶段就被 timeout 掐掉，
-    不会拖到读响应阶段，254 个地址整体能在几秒内扫完。
+    不会拖到读响应阶段。
     """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -126,10 +128,56 @@ def _tcp_open(host: str, port: int, timeout: float) -> bool:
             pass
 
 
+def _tcp_open_any(host: str, ports, timeout: float) -> int | None:
+    """多个端口同时非阻塞 connect，返回第一个连通的端口（都没有就 None）。
+
+    为什么不用 _tcp_open 挨个试：Windows 上连一个 ARP 里不存在的主机，
+    阻塞式 connect 的 settimeout 常常掐不断内核等 ARP 的那几秒，254 个地址
+    叠起来就是半分钟。非阻塞 connect 交给 select 等，超时一定生效。
+    """
+    socks: list[tuple[socket.socket, int]] = []
+    try:
+        for port in ports:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setblocking(False)
+            try:
+                s.connect_ex((host, port))
+            except OSError:
+                pass
+            socks.append((s, port))
+        deadline = time.time() + timeout
+        while socks:
+            left = deadline - time.time()
+            if left <= 0:
+                return None
+            _, wlist, xlist = select.select([], [s for s, _ in socks], [s for s, _ in socks], left)
+            for item in list(socks):
+                s, port = item
+                if s not in wlist and s not in xlist:
+                    continue
+                socks.remove(item)
+                try:
+                    err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError:
+                    err = -1
+                s.close()
+                if err == 0:
+                    return port
+        return None
+    except OSError:
+        return None
+    finally:
+        for s, _ in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 def _read_device(host: str, port: int) -> dict | None:
     """对一个已确认端口通的地址，尝试按 v0.9.27 JSON 线格式读设备信息。"""
     try:
-        with httpx.Client(timeout=3.0, trust_env=False) as c:
+        with httpx.Client(timeout=1.5, trust_env=False) as c:
             r = c.get(f"http://{host}:{port}/api/v1/status")
         if r.status_code != 200:
             return None
@@ -158,38 +206,93 @@ def _read_device(host: str, port: int) -> dict | None:
     }
 
 
-def scan_lan(timeout: float = 0.3, workers: int = 128, ports=(80, 8000)) -> dict:
+def _lan_self_ip() -> str:
+    """本机当前局域网 IP；拿不到返回空串。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("223.5.5.5", 80))
+        return s.getsockname()[0] or ""
+    except OSError:
+        return ""
+    finally:
+        s.close()
+
+
+def scan_lan(
+    timeout: float = 0.25,
+    workers: int = 255,
+    ports=(80, 8000),
+    budget: float = 8.0,
+) -> dict:
     """扫本网段 1–254，找能把 /api/v1/status 正常回出来的设备。
 
     只认 JSON 线格式（v0.9.27 稳定版）：APK 里没有 msgpack，
     扫到 MessagePack 固件也解析不了，直接跳过更诚实。
     不依赖任何发现协议，只看 HTTP 能不能通 —— 换网段、DHCP 变了都能重新找到。
 
-    端口按固件默认值试：A1 走 80，M1 走 8000（官方文档里 M1 的地址就是
-    http://10.0.0.1:8000），只扫 80 会漏掉 M1。
+    端口按固件默认值试：A1 走 80，M1 走 8000（官方文档里 M1 的热点地址就是
+    http://10.0.0.1:8000），只扫 80 会漏掉 M1。两个端口在同一次 select 里
+    并行等待，串行试会把最坏耗时翻倍。
+
+    M1 接进路由器后是否仍在 8000 上监听，官方没写明；真机扫不到就把它的
+    端口补进 ports —— 这是唯一要改的一处。
+
+    budget 是整次扫描的硬上限：到点就带着已找到的结果返回，绝不让界面
+    无限转圈。
     """
     prefix = lan_prefix()
     if not prefix:
-        return {"prefix": "", "local": "", "devices": []}
+        return {"prefix": "", "local": "", "devices": [], "elapsed": 0.0}
+
+    t0 = time.time()
+    self_ip = _lan_self_ip()
+
+    hosts = [f"{prefix}.{n}" for n in range(1, 255)]
+    hosts = [h for h in hosts if h != self_ip]
 
     found: list[dict] = []
 
-    def probe(n: int) -> dict | None:
-        host = f"{prefix}.{n}"
-        for port in ports:
-            if not _tcp_open(host, port, timeout):
-                continue
-            dev = _read_device(host, port)
-            if dev:
-                return dev
-        return None
+    def probe(host: str) -> dict | None:
+        port = _tcp_open_any(host, ports, timeout)
+        if port is None:
+            return None
+        return _read_device(host, port)
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for r in ex.map(probe, range(1, 255)):
-            if r:
-                found.append(r)
+    ex = ThreadPoolExecutor(max_workers=min(workers, max(1, len(hosts))))
+    try:
+        futs = [ex.submit(probe, h) for h in hosts]
+        try:
+            for f in as_completed(futs, timeout=budget):
+                try:
+                    r = f.result()
+                except Exception:
+                    r = None
+                if r:
+                    found.append(r)
+        except FuturesTimeout:
+            pass  # 到点了，用已经扫到的
+    finally:
+        ex.shutdown(wait=False)
+
     found.sort(key=lambda d: d["host"])
-    return {"prefix": prefix, "local": f"{prefix}.0/24", "devices": found}
+    return {
+        "prefix": prefix,
+        "local": f"{prefix}.0/24",
+        "devices": found,
+        "elapsed": round(time.time() - t0, 2),
+    }
+
+
+# 同一件事，官方两份文档写法不同：common/README 写 binding.config.get/set，
+# webui-contract 写 binding.get/set。真机以 capabilities 报的为准，这里只留候选顺序。
+ACTION_ALIASES = {
+    "binding.get": ("binding.config.get", "binding.get"),
+    "binding.set": ("binding.config.set", "binding.set"),
+    "linkage.get": ("linkage.config.get", "linkage.get"),
+    "linkage.set": ("linkage.config.set", "linkage.set"),
+    "fan.mode.set": ("fan.mode.set", "fan.mode.toggle"),
+    "set_mode": ("fan.mode.set", "fan.mode.toggle"),
+}
 
 
 class DeviceClient:
@@ -209,6 +312,7 @@ class DeviceClient:
         self.wire: str | None = None
         self.meta: dict = {}
         self._lock = threading.Lock()
+        self._caps_actions: set | None = None
 
     # ---------- 底层 ----------
     @property
@@ -365,7 +469,56 @@ class DeviceClient:
         return self.command("config.set", {"section": "mqtt", "values": values})
 
     # ---------- 写 ----------
+    def actions(self) -> set:
+        """固件 capabilities.get 里声明的动作名集合（缓存）。
+
+        官方文档对同一件事有两套写法（binding.get 与 binding.config.get），
+        真实动作以设备自报的能力表为准，不要硬编码。
+        """
+        if self._caps_actions is not None:
+            return self._caps_actions
+        acts: set = set()
+        try:
+            caps = self.capabilities()
+        except Exception:
+            return set()
+        for holder in (caps, caps.get("data") if isinstance(caps, dict) else None):
+            if isinstance(holder, dict) and isinstance(holder.get("actions"), list):
+                acts = {str(a) for a in holder["actions"]}
+                break
+        self._caps_actions = acts
+        return acts
+
+    def _candidates(self, action: str) -> list[str]:
+        alts = ACTION_ALIASES.get(action)
+        if not alts:
+            return [action]
+        acts = self.actions()
+        if acts:
+            prefer = [a for a in alts if a in acts]
+            if prefer:
+                return prefer + [a for a in alts if a not in acts]
+        return list(alts)
+
     def command(self, action: str, params: dict | None = None, request_id: str | None = None):
+        """发一条命令；动作名有多种写法时，按能力表选中的那个发。
+
+        命中 unsupported 再换下一个候选重试一次——真机上把包打出去才知道
+        哪个名字被实现，比在这里猜准。
+        """
+        last: Exception | None = None
+        for name in self._candidates(action):
+            try:
+                return self._command_once(name, params, request_id)
+            except DeviceError as ex:
+                last = ex
+                if str(getattr(ex, "kind", "")) != "unsupported":
+                    raise
+        if last is not None:
+            raise last
+        return {}
+
+    def _command_once(self, action: str, params: dict | None = None, request_id: str | None = None):
         body = {
             "request_id": request_id or uuid.uuid4().hex,
             "action": action,
@@ -396,6 +549,46 @@ class DeviceClient:
 
     def toggle_mode(self):
         return self.command("fan.mode.toggle")
+
+    # ---------- 定时任务（倒计时 / 定时关机都由固件执行）----------
+    def schedules(self) -> list:
+        """读任务列表。不同固件把列表放在 tasks/schedules/items 里，逐个试。"""
+        data = self.command("schedules.get")
+        for key in ("tasks", "schedules", "items", "list"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return val
+        return []
+
+    def schedule_put(self, task: dict) -> dict:
+        """写一条任务。countdown 用 {trigger:'countdown', seconds}，
+        到点执行 action/params；返回版本号之类的回执。"""
+        return self.command("schedules.put", task)
+
+    def schedule_delete(self, task_id) -> dict:
+        return self.command("schedules.delete", {"id": task_id})
+
+    def schedule_enable(self, task_id, enabled: bool = True) -> dict:
+        return self.command("schedules.enable", {"id": task_id, "enabled": bool(enabled)})
+
+    def find_countdown(self, action: str = "", params_match: tuple | None = None) -> dict | None:
+        """在任务列表里找出属于本应用的那条倒计时任务。
+
+        params_match 给 (键, 值) 时，用 params 里的这个键值来区分
+        「关机倒计时」和「猛抽恢复」两条不同的倒计时。
+        """
+        for task in self.schedules():
+            if (task.get("trigger") or "") != "countdown":
+                continue
+            if action and (task.get("action") or "") != action:
+                continue
+            if params_match is not None:
+                key, want = params_match
+                got = (task.get("params") or {}).get(key)
+                if got != want:
+                    continue
+            return task
+        return None
 
     def set_light(
         self,
@@ -508,6 +701,38 @@ class Link:
         self._threads: list[threading.Thread] = []
         self._wake = threading.Event()
         self._link_lock = threading.Lock()
+        # App 自己的采样落盘：重启后还能看到上一次采到的曲线。
+        # 这只是本机记录，不是设备历史——设备端不存趋势，界面上要标清楚。
+        self._hist_saved_at = 0.0
+        self._history_file = Path(__file__).resolve().parent / "history.json"
+        self._load_history()
+
+    # ---------- 采样落盘 ----------
+    def _load_history(self):
+        try:
+            raw = json.loads(self._history_file.read_text(encoding="utf-8"))
+            pts = raw.get("pm25") if isinstance(raw, dict) else None
+            vals = [float(x) for x in (pts or []) if isinstance(x, (int, float))]
+        except Exception:
+            return
+        if not vals:
+            return
+        self.state["history"] = vals[-1800:]
+        self.state["history_resumed"] = True
+
+    def _save_history(self, force: bool = False):
+        now = time.time()
+        if not force and now - self._hist_saved_at < 60:
+            return
+        self._hist_saved_at = now
+        try:
+            vals = [float(x) for x in (self.state.get("history") or [])][-1800:]
+            self._history_file.write_text(
+                json.dumps({"pm25": vals, "saved_at": int(now)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     # ---------- 配置 ----------
     @staticmethod
@@ -703,6 +928,44 @@ class Link:
     def linkage_read(self) -> dict:
         return self._a1_or_fail().linkage()
 
+    # ---------- 倒计时（交给固件执行，App 关了也生效）----------
+    def countdown_set(self, seconds: int, action: str = "fan.set", params: dict | None = None) -> dict:
+        """写一条倒计时任务：到时由固件执行 action。
+
+        先删掉同类的旧任务（同 action、同 params 判定的那条），再写新的，
+        免得任务名额（与普通定时共用 8 个）被占满。
+        """
+        client = self._a1_or_fail()
+        seconds = max(60, min(86400, int(seconds)))
+        task = {
+            "trigger": "countdown",
+            "seconds": seconds,
+            "enabled": True,
+            "action": action,
+            "params": dict(params or {}),
+        }
+        match = next(iter((params or {}).items()), None)
+        try:
+            old = client.find_countdown(action, match)
+            if old and old.get("id") is not None:
+                client.schedule_delete(old["id"])
+        except DeviceError:
+            pass
+        return client.schedule_put(task)
+
+    def countdown_clear(self, action: str = "fan.set", params: dict | None = None) -> bool:
+        """撤销本应用写的那条倒计时任务。返回是否确实删掉了一条。"""
+        client = self._a1_or_fail()
+        match = next(iter((params or {}).items()), None)
+        try:
+            old = client.find_countdown(action, match)
+        except DeviceError:
+            return False
+        if not old or old.get("id") is None:
+            return False
+        client.schedule_delete(old["id"])
+        return True
+
     def linkage_write(self, config: dict) -> dict:
         data = self._a1_or_fail().linkage_set(config)
         with self._link_lock:
@@ -873,6 +1136,7 @@ class Link:
             hist.append(float(pm))
             if len(hist) > 1800:
                 del hist[: len(hist) - 1800]
+            self._save_history()
         f = st.get("filter") or {}
         if f:
             s["filter_percent"] = int(f.get("remaining_percent") or 0)

@@ -32,6 +32,7 @@ class WifiCard(ft.Container):
         state: dict,
         on_done=None,
         compact: bool = False,
+        which: str = "a1",
     ):
         super().__init__(
             bgcolor=CARD_BG,
@@ -43,6 +44,7 @@ class WifiCard(ft.Container):
         self.state = state
         self.on_done = on_done
         self.compact = compact
+        self.which = "m1" if which == "m1" else "a1"
         self.busy = False
 
         self.cur_text = ft.Text("—", size=12, color=TEXT_SUB)
@@ -82,6 +84,8 @@ class WifiCard(ft.Container):
             ),
         )
         self.note = ft.Text("", size=11, color=TEXT_SUB)
+        # M1 固件没声明 wifi.scan，列表扫描只对 A1 有意义，M1 直接手填 SSID
+        self.scan_btn.visible = self.which == "a1"
 
         controls = [
             ft.Text(t("wifi_net"), size=13, color=TEXT_SUB),
@@ -106,7 +110,7 @@ class WifiCard(ft.Container):
             self._update()
             return
         try:
-            info = await asyncio.to_thread(link.wifi_state)
+            info = await asyncio.to_thread(link.wifi_state, self.which)
         except DeviceError as ex:
             self.cur_text.value = str(ex)
             self.cur_text.color = TEXT_SUB
@@ -149,7 +153,7 @@ class WifiCard(ft.Container):
             err = t("wifi_none_net")
         else:
             try:
-                nets = await asyncio.to_thread(link.wifi_scan)
+                nets = await asyncio.to_thread(link.wifi_scan, 8.0, self.which)
             except DeviceError as ex:
                 err = str(ex)
             except Exception:
@@ -224,7 +228,7 @@ class WifiCard(ft.Container):
         self.note.color = TEXT_SUB
         self._update()
         try:
-            res = await asyncio.to_thread(link.wifi_connect, ssid, pw)
+            res = await asyncio.to_thread(link.wifi_connect, ssid, pw, self.which)
         except DeviceError as ex:
             self.busy = False
             self.connect_btn.disabled = False

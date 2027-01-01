@@ -72,8 +72,9 @@ class OnboardingView(ft.Container):
         self.body = ft.Container(expand=True, content=None)
         self.footer = ft.Column(spacing=10, controls=[])
 
-        # 配网覆盖层：A1 连上以后，可以在引导里直接把它接进家用 WiFi
-        self._wifi_card = None
+        # 配网覆盖层：每台设备都能在引导里直接接进家用 WiFi，卡片按设备缓存
+        self._wifi_cards: dict = {}
+        self._wifi_which = "a1"
         self._overlay = ft.Container(
             expand=True,
             bgcolor=BG,
@@ -192,7 +193,11 @@ class OnboardingView(ft.Container):
 
             phase = self.phase[which]
             if phase == "idle":
-                status, dot_color = "—", "#D5DAE3"
+                err = self.state.get(f"onb_{which}_err") or ""
+                if err:
+                    status, dot_color = err, RED
+                else:
+                    status, dot_color = "—", "#D5DAE3"
             elif phase == "scanning":
                 status, dot_color = t("ob_scanning"), AMBER
             elif phase == "found":
@@ -206,16 +211,16 @@ class OnboardingView(ft.Container):
                 status, dot_color = t("ob_connected"), GREEN
 
             tail: list[ft.Control] = []
-            if which == "a1" and phase == "connected":
-                tail = [
-                    ft.Row(
-                        [
-                            ft.TextButton(
-                                t("wifi_configure"), on_click=self._open_wifi
-                            )
-                        ]
-                    )
-                ]
+            tail = [
+                ft.Row(
+                    [
+                        ft.TextButton(
+                            t("wifi_configure_for", name=name),
+                            on_click=lambda e, w=which: self._open_wifi(w),
+                        )
+                    ]
+                )
+            ]
 
             return [
                 ft.Container(height=6),
@@ -465,7 +470,7 @@ class OnboardingView(ft.Container):
                 label = t("ob_retry")
                 action = lambda e: self.page_ref.run_task(self._connect, which)
             else:
-                label = t("ob_connect")
+                label = t("ob_find_device")
                 action = lambda e: self.page_ref.run_task(self._scan, which)
             return [
                 self._primary(label, action, enabled=action is not None),
@@ -518,13 +523,21 @@ class OnboardingView(ft.Container):
         self.page_ref.update()
 
     # ---------- 配网（A1 连上后才知道 MAC，正是配网时机）----------
-    def _open_wifi(self, e=None):
-        if self._wifi_card is None:
+    def _open_wifi(self, which: str = "a1"):
+        self._wifi_which = "m1" if which == "m1" else "a1"
+        card = self._wifi_cards.get(self._wifi_which)
+        if card is None:
             from views.wifi import WifiCard
 
-            self._wifi_card = WifiCard(
-                self.page_ref, self.state, on_done=self._on_wifi_done, compact=True
+            card = WifiCard(
+                self.page_ref,
+                self.state,
+                on_done=self._on_wifi_done,
+                compact=True,
+                which=self._wifi_which,
             )
+            self._wifi_cards[self._wifi_which] = card
+        title = t("ob_a1_name") if self._wifi_which == "a1" else t("ob_m1_name")
         self._overlay.content = ft.Column(
             spacing=10,
             expand=True,
@@ -536,14 +549,14 @@ class OnboardingView(ft.Container):
                     controls=[
                         ft.IconButton(ft.Icons.CLOSE, on_click=self._close_wifi),
                         ft.Text(
-                            t("wifi_configure"),
+                            f"{t('wifi_configure')} · {title}",
                             size=16,
                             weight=ft.FontWeight.W_600,
                             color=TEXT_MAIN,
                         ),
                     ],
                 ),
-                self._wifi_card,
+                card,
             ],
         )
         self._overlay.visible = True
@@ -554,20 +567,77 @@ class OnboardingView(ft.Container):
         self.page_ref.update()
 
     def _on_wifi_done(self, ssid: str, ip: str):
-        # 引导阶段不切地址：手机还挂在 A1 热点上，新 IP 在路由器网段，切了会连不上
-        self.state["a1_provisioned"] = True
-        self.state["a1_ssid"] = ssid
+        # 引导阶段不切地址：手机还挂在设备热点上，新 IP 在路由器网段，切了会连不上
+        which = self._wifi_which
+        self.state[f"{which}_provisioned"] = True
+        self.state[f"{which}_ssid"] = ssid
+        self._ap_hint = ip or ""
+        self.state["onb_wifi_ip_" + which] = ip or ""
+        try:
+            self._render()
+            self.page_ref.update()
+        except Exception:
+            pass
 
     async def _scan(self, which: str):
+        """真扫本网段找设备，扫到就直接填地址、写配置、探通。
+
+        引导阶段手机可能还挂在设备热点上：那时扫到的只会是设备自己的热点地址
+        （A1 是 192.168.0.1），不是路由器分配的地址。这种情况如实提示用户切回
+        家里 WiFi，不把热点地址当成最终地址存下来。
+        """
         self.phase[which] = "scanning"
         self.state[f"onb_{which}"] = "scanning"
+        self.state[f"onb_{which}_err"] = ""
         self._render()
         self.page_ref.update()
-        await asyncio.sleep(1.1)
-        self.phase[which] = "found"
-        self.state[f"onb_{which}"] = "found"
-        self._render()
-        self.page_ref.update()
+
+        link = self.state.get("link")
+        res: dict = {}
+        if link is not None:
+            try:
+                res = await asyncio.to_thread(link.scan)
+            except Exception as ex:  # noqa: BLE001
+                self._log(f"scan {which}: {type(ex).__name__}: {ex}")
+                res = {}
+        devices = res.get("devices") or []
+        hits = [d for d in devices if which in (d.get("model") or "")]
+        if not hits and len(devices) == 1:
+            # 有些固件的 model 字段是空的，只有一台时按用户选的那台算
+            hits = devices
+
+        if not hits:
+            self.phase[which] = "idle"
+            self.state[f"onb_{which}"] = "idle"
+            self.state[f"onb_{which}_err"] = (
+                t("ob_scan_no_lan")
+                if not res.get("prefix")
+                else t("ob_scan_none", p=res.get("prefix") or "")
+            )
+            self._render()
+            self.page_ref.update()
+            return
+
+        dev = hits[0]
+        host = dev.get("host") or ""
+        sock_ip = f"192.168.0.1" if which == "a1" else "10.0.0.1"
+        if host.split(":")[0] == sock_ip:
+            # 还是设备自己的热点地址，说明手机连着热点，没切回家里的路由器
+            self.phase[which] = "idle"
+            self.state[f"onb_{which}"] = "idle"
+            self.state[f"onb_{which}_err"] = t("ob_scan_hotspot")
+            self._render()
+            self.page_ref.update()
+            return
+
+        # 地址写进配置并重建客户端，然后再探一次，通了才算 connected
+        patch = self.state.get("patch_host")
+        if callable(patch):
+            try:
+                patch(which, host)
+            except Exception as ex:  # noqa: BLE001
+                self._log(f"patch_host {which}: {type(ex).__name__}: {ex}")
+        await self._connect(which)
 
     async def _connect(self, which: str):
         self.phase[which] = "connecting"

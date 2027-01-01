@@ -562,14 +562,22 @@ class Link:
         self._wake.set()
 
     # ---------- WiFi 配网（同步，UI 用 asyncio.to_thread 调）----------
-    def wifi_scan(self, wait: float = 8.0) -> list[dict]:
+    def _dev_or_fail(self, dev: str = "a1") -> DeviceClient:
+        """按设备取客户端，没配地址就如实报离线。"""
+        client = self.a1 if dev == "a1" else self.m1
+        if client is None:
+            raise DeviceError(
+                "尚未配置 A1 地址" if dev == "a1" else "尚未配置 M1 地址", "offline"
+            )
+        return client
+
+    def wifi_scan(self, wait: float = 8.0, dev: str = "a1") -> list[dict]:
         """发起一次扫描并等结果。返回 [{ssid, rssi}]，按信号从强到弱。"""
-        if self.a1 is None:
-            raise DeviceError("尚未配置 A1 地址")
-        self.a1.command("wifi.scan")
+        client = self._dev_or_fail(dev)
+        client.command("wifi.scan")
         deadline = time.time() + wait
         while time.time() < deadline:
-            data = self.a1.command("wifi.scan.get")
+            data = client.command("wifi.scan.get")
             if not data.get("scanning"):
                 nets = list(data.get("networks") or [])
                 nets.sort(key=lambda n: -(n.get("rssi") or -120))
@@ -577,16 +585,15 @@ class Link:
             time.sleep(0.5)
         return []
 
-    def wifi_state(self) -> dict:
+    def wifi_state(self, dev: str = "a1") -> dict:
         """当前网络：脱敏配置里的 ssid，加上状态里的 ssid / ip / 连接与热点标志。"""
-        if self.a1 is None:
-            raise DeviceError("尚未配置 A1 地址")
+        client = self._dev_or_fail(dev)
         cfg = {}
         try:
-            cfg = self.a1.config()
+            cfg = client.config()
         except DeviceError:
             pass
-        st = self.a1.status()
+        st = client.status()
         ssid = st.get("ssid") or cfg.get("ssid") or ""
         return {
             "ssid": ssid,
@@ -594,24 +601,23 @@ class Link:
             "wifi_connected": bool(st.get("wifi_connected")),
             "ap_active": bool(st.get("ap_active")),
             "password_set": bool(cfg.get("wifi_password_set")),
-            "host": self.a1.host,
+            "host": client.host,
         }
 
-    def wifi_connect(self, ssid: str, password: str = "") -> dict:
+    def wifi_connect(self, ssid: str, password: str = "", dev: str = "a1") -> dict:
         """config.set 写 WiFi，然后等设备真正连上。
 
         固件语义：ssid 必填；password 为空表示开放网络，非空必须 8–63 位；
         换 SSID 会先清空旧密码。写入后设备先去试连，这期间其它写命令返回 busy。
         """
-        if self.a1 is None:
-            raise DeviceError("尚未配置 A1 地址")
+        client = self._dev_or_fail(dev)
         ssid = (ssid or "").strip()
         if not ssid:
             raise DeviceError("请选择或填写 WiFi 名称")
         pw = password or ""
         if pw and not (8 <= len(pw) <= 63):
             raise DeviceError("WiFi 密码需为 8–63 位")
-        self.a1.command(
+        client.command(
             "config.set", {"section": "wifi", "values": {"ssid": ssid, "password": pw}}
         )
         deadline = time.time() + 25
@@ -619,7 +625,7 @@ class Link:
         while time.time() < deadline:
             time.sleep(1.2)
             try:
-                last = self.a1.status()
+                last = client.status()
             except DeviceError:
                 continue
             if last.get("ssid") == ssid and last.get("wifi_connected"):

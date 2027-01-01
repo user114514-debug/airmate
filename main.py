@@ -217,6 +217,16 @@ def main(page: ft.Page):
         save_cfg(cfg)
         LINK.configure(cfg["a1_host"], a1_pw, m1.strip(), m1_pw)
 
+    def patch_host(which: str, host: str):
+        """只改一台设备的地址：另一台的地址与两台的密码都保持原样。"""
+        a1 = cfg.get("a1_host", "")
+        m1 = cfg.get("m1_host", "")
+        if which == "a1":
+            a1 = host
+        else:
+            m1 = host
+        save_hosts(a1, cfg.get("a1_pw", ""), m1, cfg.get("m1_pw", ""))
+
     def probe(kind: str) -> str:
         """同步探一次设备，返回空串表示成功，否则返回中文失败原因。"""
         host = (
@@ -285,6 +295,7 @@ def main(page: ft.Page):
 
     STATE["link"] = LINK
     STATE["save_hosts"] = save_hosts
+    STATE["patch_host"] = patch_host
     STATE["probe"] = probe
     STATE["apply_conn"] = apply_conn
     STATE["demo_seed"] = demo_seed

@@ -419,6 +419,11 @@ def main(page: ft.Page):
     def build_onboarding():
         STATE["rebuild"] = rebuild
         set_root(OnboardingView(page, STATE, on_finish))
+        # 开屏交棒过来时这里没有别的地方会 update：不补这一次，界面会停在白的
+        try:
+            page.update()
+        except Exception:
+            pass
 
     def on_finish(result: dict):
         cfg.update({"lang": lang(), "onboarded": True})

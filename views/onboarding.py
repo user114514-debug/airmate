@@ -38,7 +38,7 @@ class OnboardingView(ft.Container):
         super().__init__(
             expand=True,
             bgcolor=BG,
-            padding=ft.Padding.only(left=24, right=24, top=30, bottom=24),
+            padding=ft.Padding.only(left=24, right=24, top=16, bottom=20),
         )
         self.page_ref = page
         self.state = state
@@ -93,7 +93,7 @@ class OnboardingView(ft.Container):
             expand=True,
             controls=[
                 ft.Column(
-                    spacing=16,
+                    spacing=14,
                     expand=True,
                     controls=[brand, self.dots, self.body, self.footer],
                 ),
@@ -118,11 +118,16 @@ class OnboardingView(ft.Container):
             self._sync_pair(which)
             return
         try:
-            self.body.content = ft.Column(
-                spacing=16,
+            # 配对页内容最长（设备卡 + 提示 + 三步指引 + 配网入口），小屏真机上会顶破
+            # 可用高度，把底部按钮压到主按钮底下。这两步改成可滚动，让内容自己让位。
+            scroll = s in (2, 3)
+            self._body_col = ft.Column(
+                spacing=14 if scroll else 16,
                 expand=True,
+                scroll=ft.ScrollMode.AUTO if scroll else None,
                 controls=self._step_controls(),
             )
+            self.body.content = self._body_col
             self.footer.controls = self._footer_controls()
             self.dots.controls = self._dot_controls()
             self._rendered_step = s
@@ -434,7 +439,7 @@ class OnboardingView(ft.Container):
                 ft.Text(t("ob_demo_note"), size=11, color=MUTED),
                 self._ap_block(which),
                 *tail,
-                ft.Container(expand=True),
+                ft.Container(height=8),
             ]
 
         # 完成
@@ -560,6 +565,13 @@ class OnboardingView(ft.Container):
         txt.animate_opacity = ft.Animation(200, ft.AnimationCurve.EASE_OUT)
         txt.opacity = 1
         self._safe_update()
+        # 这一步说明有四五行长，展开时常落在屏外。淡入完把它带进视野。
+        col = getattr(self, "_body_col", None)
+        if col is not None:
+            try:
+                await col.scroll_to(offset=-1, duration=240)
+            except Exception:  # noqa: BLE001
+                pass
 
     async def _help_hide(self, txt):
         await asyncio.sleep(0.15)

@@ -21,7 +21,7 @@ import flet as ft
 
 from device import DeviceClient, DeviceError, Link
 from i18n import lang, set_lang, t
-from theme import PAGE_BG
+from theme import PAGE_BG, stagger_in
 from views.history import HistoryView
 from views.home import HomeView
 from views.m1 import M1View
@@ -377,6 +377,14 @@ def main(page: ft.Page):
                 nav.selected_index = idx
             page.update()
 
+            # 每页第一次进来，顶层卡片错峰淡入上浮（之后再进来只走页面 fade through）
+            seen = STATE.setdefault("staggered_pages", set())
+            if idx not in seen:
+                seen.add(idx)
+                kids = getattr(views[idx], "controls", None)
+                if isinstance(kids, list) and 0 < len(kids) <= 8:
+                    stagger_in(page, list(kids))
+
         async def on_nav(e):
             await switch_to(e.control.selected_index)
 
@@ -403,6 +411,8 @@ def main(page: ft.Page):
 
         set_root(ft.Column([holder, nav], expand=True, spacing=0))
         page.update()
+        # 首页的入场动画由 HomeView 自己负责（三卡错峰 + 数值滚动），先登记掉
+        STATE.setdefault("staggered_pages", set()).add(start_idx)
         page.run_task(home.play_intro)
 
     # ---------- 引导 ----------
@@ -418,6 +428,8 @@ def main(page: ft.Page):
         rebuild()
 
     # ---------- 重建（切语言 / 演示模式 / 完成引导）----------
+    boot = {"splash_done": False}
+
     def rebuild():
         STATE["ui_gen"] = STATE.get("ui_gen", 1) + 1
         STATE["lang"] = lang()
@@ -431,14 +443,24 @@ def main(page: ft.Page):
             page.update()
         except Exception:
             pass
-        if cfg.get("onboarded"):
-            build_main()
-        else:
-            build_onboarding()
+        target = build_main if cfg.get("onboarded") else build_onboarding
+        if not boot["splash_done"]:
+            # 只在启动那一刻放一次开屏；切语言、开关演示模式这种重建不再重播
+            boot["splash_done"] = True
+            show_splash(target)
+            return
+        target()
         try:
             page.update()
         except Exception:
             pass
+
+    def show_splash(then):
+        from views.splash import SplashView
+
+        splash = SplashView(page, on_done=then)
+        set_root(splash)
+        page.run_task(splash.play)
 
     rebuild()
 

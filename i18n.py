@@ -182,6 +182,7 @@ STR = {
         "language_desc": "界面显示语言",
         # ---- 引导 ----
         "ob_welcome_title": "欢迎使用 airmate",
+        "splash_sub": "空气质量与净化控制",
         "ob_welcome_desc": "斐讯 A1 空气净化器与悟空 M1 空气质量检测仪的自研遥控应用，界面与数据均由本地掌控。",
         "ob_get_started": "开始设置",
         "ob_next": "下一步",
@@ -499,6 +500,7 @@ STR = {
         "language_desc": "Interface language",
         # ---- onboarding ----
         "ob_welcome_title": "Welcome to airmate",
+        "splash_sub": "Air quality and purification control",
         "ob_welcome_desc": "A self-developed remote app for the Phicomm A1 air purifier and the WuKong M1 air monitor. Both the interface and the data stay under local control.",
         "ob_get_started": "Get started",
         "ob_next": "Next",

@@ -1,5 +1,7 @@
 """配色、圆角、阴影、动画时长——所有视觉常量集中在这里，方便整体换肤。"""
 
+import asyncio
+
 import flet as ft
 
 # ---- 亮色：Material 3 色调分层（页面暗一档，卡片亮一档）----
@@ -41,3 +43,57 @@ def level_color(aqi: int):
         if aqi <= limit:
             return name, fg, bg
     return LEVELS[-1][1], LEVELS[-1][2], LEVELS[-1][3]
+
+
+def stagger_in(page: ft.Page, controls, interval: float = 0.055):
+    """让一组控件错峰淡入上浮（首次进入某页时用）。
+
+    finally 里无条件把每个控件归位并清掉动画属性：中途切页、界面重建把循环打断，
+    也不会留下 opacity=0 的僵尸控件——这是这类"先设 0 再动画"最容易踩的坑。
+    """
+    live = []
+    for c in controls:
+        try:
+            c.opacity = 0
+            c.offset = ft.Offset(0, 0.045)
+            c.animate_opacity = ft.Animation(T_BASE, EASE)
+            c.animate_offset = ft.Animation(T_BASE, EASE)
+        except Exception:
+            continue
+        live.append(c)
+    if not live:
+        return
+    try:
+        page.update()
+    except Exception:
+        pass
+
+    async def run():
+        try:
+            for c in live:
+                await asyncio.sleep(interval)
+                try:
+                    c.opacity = 1
+                    c.offset = ft.Offset(0, 0)
+                except Exception:
+                    pass
+                try:
+                    page.update()
+                except Exception:
+                    return
+        finally:
+            for c in live:
+                try:
+                    c.opacity = 1
+                    c.offset = ft.Offset(0, 0)
+                    c.animate_opacity = None
+                    c.animate_offset = None
+                except Exception:
+                    pass
+            try:
+                page.update()
+            except Exception:
+                pass
+
+    page.run_task(run)
+

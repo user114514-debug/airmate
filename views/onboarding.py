@@ -111,41 +111,53 @@ class OnboardingView(ft.Container):
     def _step_controls(self) -> list[ft.Control]:
         s = self.step
         if s == 0:
+            self._w_logo = ft.Container(
+                width=96,
+                height=96,
+                border_radius=32,
+                bgcolor=GREEN,
+                alignment=ft.Alignment.CENTER,
+                opacity=0,
+                scale=0.72,
+                animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT),
+                animate_scale=ft.Animation(700, ft.AnimationCurve.ELASTIC_OUT),
+                shadow=[
+                    ft.BoxShadow(
+                        blur_radius=26,
+                        color="#331F8A5B",
+                        offset=ft.Offset(0, 10),
+                    )
+                ],
+                content=ft.Icon(ft.Icons.AIR, size=44, color="#FFFFFF"),
+            )
+            self._w_title = ft.Text(
+                t("ob_welcome_title"),
+                size=23,
+                weight=ft.FontWeight.W_700,
+                color=TEXT_MAIN,
+                text_align=ft.TextAlign.CENTER,
+                opacity=0,
+                offset=ft.Offset(0, 0.12),
+                animate_opacity=ft.Animation(300, ft.AnimationCurve.EASE_OUT),
+                animate_offset=ft.Animation(300, ft.AnimationCurve.EASE_OUT),
+            )
+            self._w_desc = ft.Text(
+                t("ob_welcome_desc"),
+                size=13,
+                color=TEXT_SUB,
+                text_align=ft.TextAlign.CENTER,
+                opacity=0,
+                offset=ft.Offset(0, 0.12),
+                animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT),
+                animate_offset=ft.Animation(320, ft.AnimationCurve.EASE_OUT),
+            )
+            self.page_ref.run_task(self._welcome_intro)
             return [
                 ft.Container(expand=True),
                 ft.Column(
                     spacing=16,
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Container(
-                            width=96,
-                            height=96,
-                            border_radius=32,
-                            bgcolor=GREEN,
-                            alignment=ft.Alignment.CENTER,
-                            shadow=[
-                                ft.BoxShadow(
-                                    blur_radius=26,
-                                    color="#331F8A5B",
-                                    offset=ft.Offset(0, 10),
-                                )
-                            ],
-                            content=ft.Icon(ft.Icons.AIR, size=44, color="#FFFFFF"),
-                        ),
-                        ft.Text(
-                            t("ob_welcome_title"),
-                            size=23,
-                            weight=ft.FontWeight.W_700,
-                            color=TEXT_MAIN,
-                            text_align=ft.TextAlign.CENTER,
-                        ),
-                        ft.Text(
-                            t("ob_welcome_desc"),
-                            size=13,
-                            color=TEXT_SUB,
-                            text_align=ft.TextAlign.CENTER,
-                        ),
-                    ],
+                    controls=[self._w_logo, self._w_title, self._w_desc],
                 ),
                 ft.Container(expand=True),
             ]
@@ -512,6 +524,39 @@ class OnboardingView(ft.Container):
         self.footer.opacity = 1
         self.page_ref.update()
         await asyncio.sleep(0.22)
+
+    async def _welcome_intro(self):
+        """欢迎页入场：logo 弹性放大，标题与说明依次上浮。
+
+        控件刚在 _step_controls 里重建，要晚一帧才挂得上，所以先等一小段再动；
+        中途翻页（step 变了）就整段作废，别对着旧控件写值。
+        """
+        logo = getattr(self, "_w_logo", None)
+        title = getattr(self, "_w_title", None)
+        desc = getattr(self, "_w_desc", None)
+        if logo is None or title is None or desc is None:
+            return
+        await asyncio.sleep(0.05)
+        if self.step != 0:
+            return
+        self.page_ref.update()
+        logo.opacity = 1
+        logo.scale = 1
+        self.page_ref.update()
+
+        await asyncio.sleep(0.18)
+        if self.step != 0:
+            return
+        title.opacity = 1
+        title.offset = ft.Offset(0, 0)
+        self.page_ref.update()
+
+        await asyncio.sleep(0.10)
+        if self.step != 0:
+            return
+        desc.opacity = 1
+        desc.offset = ft.Offset(0, 0)
+        self.page_ref.update()
 
     def _pick_lang(self, code: str):
         if self.lang_choice == code:

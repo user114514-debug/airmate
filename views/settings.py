@@ -136,6 +136,13 @@ class SettingsView(ft.Column):
             border_radius=10,
         )
         self.save_note = ft.Text("", size=11, color=TEXT_SUB)
+        self.scan_note = ft.Text("", size=11, color=TEXT_SUB)
+        self.scan_box = ft.Column(spacing=6, visible=False, controls=[])
+        self.scanning = False
+        self.scan_btn = ft.TextButton(
+            content=ft.Text(t("device_find"), size=13),
+            on_click=self._on_scan,
+        )
         self.save_btn = ft.FilledButton(
             content=ft.Text(t("save_connect"), size=13),
             on_click=self._save_hosts,
@@ -159,7 +166,12 @@ class SettingsView(ft.Column):
                     self.a1_field,
                     self.m1_status,
                     self.m1_field,
-                    ft.Row([self.save_btn]),
+                    ft.Row(
+                        [self.scan_btn, self.save_btn],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    self.scan_box,
+                    self.scan_note,
                     self.save_note,
                     ft.Text(t("m1_lock_note"), size=11, color=TEXT_SUB),
                 ],
@@ -328,6 +340,101 @@ class SettingsView(ft.Column):
         self.save_note.value = t("saved_probing")
         self.save_note.color = TEXT_SUB
         self.page_ref.update()
+
+    # ---------- 自动发现（米家式：扫本网段，不用手填 IP）----------
+    def _upd(self):
+        try:
+            self.page_ref.update()
+        except Exception:
+            pass
+
+    def _on_scan(self, e=None):
+        if self.scanning:
+            return
+        self.scanning = True
+        self.scan_btn.disabled = True
+        self.scan_box.visible = False
+        self.scan_box.controls = []
+        self.scan_note.value = t("device_scanning")
+        self.scan_note.color = TEXT_SUB
+        self._upd()
+        self.page_ref.run_task(self._scan_task)
+
+    async def _scan_task(self):
+        link = self.state.get("link")
+        res = {"prefix": "", "devices": []}
+        if link is not None:
+            try:
+                res = await asyncio.to_thread(link.scan)
+            except Exception:
+                res = {"prefix": "", "devices": []}
+        self.scanning = False
+        self.scan_btn.disabled = False
+        prefix = res.get("prefix") or ""
+        devices = res.get("devices") or []
+        if not prefix:
+            self.scan_note.value = t("device_no_lan")
+            self.scan_note.color = RED
+            self._upd()
+            return
+        if not devices:
+            self.scan_note.value = t("device_find_none", p=prefix)
+            self.scan_note.color = RED
+            self._upd()
+            return
+        a1_only = [
+            d
+            for d in devices
+            if "a1" in (d.get("model") or "") and "m1" not in (d.get("model") or "")
+        ]
+        m1_only = [d for d in devices if "m1" in (d.get("model") or "")]
+        if len(devices) == 1 and (len(a1_only) == 1 or len(m1_only) == 1):
+            d = devices[0]
+            if a1_only:
+                self.a1_field.value = d["host"]
+            else:
+                self.m1_field.value = d["host"]
+            self.scan_note.value = t("device_found_auto", h=d["host"])
+            self.scan_note.color = GREEN
+            self._save_hosts(None)
+            self._upd()
+            return
+        rows = []
+        for d in devices:
+            bits = [d["host"]]
+            if d.get("name"):
+                bits.append(d["name"])
+            if d.get("model"):
+                bits.append(d["model"])
+            rows.append(
+                ft.Container(
+                    on_click=lambda e, dd=d: self._pick(dd),
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=9),
+                    border_radius=10,
+                    bgcolor="#F2F4F8",
+                    content=ft.Text(
+                        " · ".join(bits) + t("device_pick_hint"),
+                        size=12,
+                        color=TEXT_MAIN,
+                    ),
+                )
+            )
+        self.scan_box.controls = rows
+        self.scan_box.visible = True
+        self.scan_note.value = t("device_found_multi", n=len(devices))
+        self.scan_note.color = TEXT_SUB
+        self._upd()
+
+    def _pick(self, d: dict):
+        model = d.get("model") or ""
+        if "m1" in model:
+            self.m1_field.value = d["host"]
+        else:
+            self.a1_field.value = d["host"]
+        self.scan_note.value = t("device_found_auto", h=d["host"])
+        self.scan_note.color = GREEN
+        self._save_hosts(None)
+        self._upd()
 
     async def _watch_dev(self):
         while self.state.get("ui_gen", 0) == self.gen:

@@ -44,9 +44,11 @@ status 关键字段（device_status.c encode_a1 核实）
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -83,6 +85,111 @@ class DeviceError(Exception):
         super().__init__(message)
         self.message = message
         self.kind = kind
+
+
+def lan_prefix() -> str:
+    """本机（或手机）当前所在局域网的 /24 前缀，例如 192.168.1。
+
+    取不到就返回空串 —— 调用方据此提示"没有拿到局域网地址"。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("223.5.5.5", 80))
+        ip = s.getsockname()[0]
+    except OSError:
+        ip = ""
+    finally:
+        s.close()
+    parts = (ip or "").split(".")
+    if len(parts) != 4 or parts[0] in ("", "0", "127"):
+        return ""
+    return ".".join(parts[:3])
+
+
+def _tcp_open(host: str, port: int, timeout: float) -> bool:
+    """先做一次纯 TCP connect 探测。
+
+    比直接发 HTTP 快一个量级：不在线的主机在 connect 阶段就被 timeout 掐掉，
+    不会拖到读响应阶段，254 个地址整体能在几秒内扫完。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _read_device(host: str, port: int) -> dict | None:
+    """对一个已确认端口通的地址，尝试按 v0.9.27 JSON 线格式读设备信息。"""
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as c:
+            r = c.get(f"http://{host}:{port}/api/v1/status")
+        if r.status_code != 200:
+            return None
+        body = r.content or b""
+        if not body.strip().startswith(b"{"):
+            return None
+        payload = json.loads(body)
+    except Exception:
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        data = payload if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    dev = str(data.get("device_id") or "").replace(":", "").lower()
+    if len(dev) < 12:
+        return None
+    addr = host if port == 80 else f"{host}:{port}"
+    return {
+        "host": addr,
+        "device_id": dev[:12],
+        "name": data.get("name") or "",
+        "model": str(data.get("model") or "").lower(),
+        "version": data.get("version") or "",
+        "ssid": data.get("ssid") or "",
+    }
+
+
+def scan_lan(timeout: float = 0.3, workers: int = 128, ports=(80, 8000)) -> dict:
+    """扫本网段 1–254，找能把 /api/v1/status 正常回出来的设备。
+
+    只认 JSON 线格式（v0.9.27 稳定版）：APK 里没有 msgpack，
+    扫到 MessagePack 固件也解析不了，直接跳过更诚实。
+    不依赖任何发现协议，只看 HTTP 能不能通 —— 换网段、DHCP 变了都能重新找到。
+
+    端口按固件默认值试：A1 走 80，M1 走 8000（官方文档里 M1 的地址就是
+    http://10.0.0.1:8000），只扫 80 会漏掉 M1。
+    """
+    prefix = lan_prefix()
+    if not prefix:
+        return {"prefix": "", "local": "", "devices": []}
+
+    found: list[dict] = []
+
+    def probe(n: int) -> dict | None:
+        host = f"{prefix}.{n}"
+        for port in ports:
+            if not _tcp_open(host, port, timeout):
+                continue
+            dev = _read_device(host, port)
+            if dev:
+                return dev
+        return None
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for r in ex.map(probe, range(1, 255)):
+            if r:
+                found.append(r)
+    found.sort(key=lambda d: d["host"])
+    return {"prefix": prefix, "local": f"{prefix}.0/24", "devices": found}
 
 
 class DeviceClient:
@@ -534,6 +641,10 @@ class Link:
         if self.a1 is None:
             raise DeviceError("尚未配置 A1 地址", "offline")
         return self.a1
+
+    def scan(self) -> dict:
+        """扫一遍当前局域网里的设备。同步执行，UI 侧用 asyncio.to_thread 调。"""
+        return scan_lan()
 
     def mqtt_read(self, dev: str) -> dict:
         """读某台设备的 MQTT 段（脱敏，只有密码是否已设的标记）。"""
